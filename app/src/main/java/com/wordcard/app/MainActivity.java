@@ -29,7 +29,6 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
-import android.text.method.ScrollingMovementMethod;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -44,9 +43,11 @@ import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.TreeSet;
@@ -81,9 +82,13 @@ public class MainActivity extends Activity {
     private boolean scanning;
     private TextView statusView;
     private TextView logView;
+    private ScrollView logScrollView;
     private EditText indexView;
+    private EditText slotView;
     private CheckBox screensaverEnabledView;
     private EditText screensaverTimeoutView;
+    private final SimpleDateFormat logTimeFormat =
+            new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
 
     private static final int UPLOAD_IDLE = 0;
     private static final int UPLOAD_WAIT_BEGIN = 1;
@@ -284,14 +289,19 @@ public class MainActivity extends Activity {
     }
 
     private void buildUi() {
-        ScrollView scroll = new ScrollView(this);
+        LinearLayout screen = new LinearLayout(this);
+        screen.setOrientation(LinearLayout.VERTICAL);
+        setContentView(screen);
+
+        ScrollView controlsScroll = new ScrollView(this);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(28, 24, 28, 28);
-        scroll.addView(root, new ViewGroup.LayoutParams(
+        root.setPadding(28, 24, 28, 16);
+        controlsScroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        setContentView(scroll);
+        screen.addView(controlsScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         TextView title = new TextView(this);
         title.setText("WordCard BLE Test");
@@ -359,24 +369,53 @@ public class MainActivity extends Activity {
         addWeightedButton(familiarRow, "Unmark", v -> writeFamiliar(false));
 
         addButton(root, "RESET_PROGRESS", v -> writeCommand(new byte[]{0x04}));
-        addButton(root, "Upload demo wordbook", v -> startDemoUpload());
+
+        LinearLayout bookRow = new LinearLayout(this);
+        bookRow.setOrientation(LinearLayout.HORIZONTAL);
+        bookRow.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(bookRow);
+
+        slotView = new EditText(this);
+        slotView.setHint("slot 0-3");
+        slotView.setText("0");
+        slotView.setInputType(InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams slotParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        bookRow.addView(slotView, slotParams);
+
+        addWeightedButton(bookRow, "LIST_BOOKS", v -> writeCommand(new byte[]{0x13}));
+        addWeightedButton(bookRow, "SELECT_BOOK", v -> writeBookSlotCommand(0x14));
+        addWeightedButton(bookRow, "DELETE_BOOK", v -> writeBookSlotCommand(0x15));
+
+        addButton(root, "Upload demo wordbook to slot", v -> startDemoUpload());
+
+        LinearLayout logSection = new LinearLayout(this);
+        logSection.setOrientation(LinearLayout.VERTICAL);
+        logSection.setPadding(28, 8, 28, 20);
 
         LinearLayout logRow = new LinearLayout(this);
         logRow.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(logRow);
+        logSection.addView(logRow);
         addWeightedButton(logRow, "Copy log", v -> copyLog());
         addWeightedButton(logRow, "Clear log", v -> logView.setText(""));
 
+        logScrollView = new ScrollView(this);
         logView = new TextView(this);
         logView.setTextSize(11);
         logView.setTypeface(android.graphics.Typeface.MONOSPACE);
         logView.setTextIsSelectable(true);
-        logView.setMovementMethod(new ScrollingMovementMethod());
         logView.setBackgroundColor(Color.rgb(245, 245, 245));
         logView.setPadding(16, 12, 16, 12);
-        LinearLayout.LayoutParams logParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 420);
-        root.addView(logView, logParams);
+        logScrollView.addView(logView, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        int logHeight = (int) (220 * getResources().getDisplayMetrics().density);
+        logSection.addView(logScrollView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, logHeight));
+
+        screen.addView(logSection, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private void addButton(LinearLayout parent, String text, View.OnClickListener listener) {
@@ -585,6 +624,10 @@ public class MainActivity extends Activity {
             setStatus("Upload already in progress");
             return;
         }
+        int slot = getSlot();
+        if (slot < 0) {
+            return;
+        }
         byte[] data;
         try {
             data = buildDemoPackage();
@@ -598,9 +641,28 @@ public class MainActivity extends Activity {
         uploadBeginWritten = false;
         uploadBeginResponse = false;
         uploadState = UPLOAD_WAIT_BEGIN;
-        appendLog("upload package: " + data.length + " bytes");
-        writeCommand(new byte[]{0x10, (byte) (data.length & 0xFF),
-                (byte) ((data.length >> 8) & 0xFF)});
+        appendLog("upload package: " + data.length + " bytes to slot " + slot);
+        writeCommand(new byte[]{0x10, (byte) slot,
+                (byte) (data.length & 0xFF), (byte) ((data.length >> 8) & 0xFF)});
+    }
+
+    private int getSlot() {
+        try {
+            int slot = Integer.parseInt(slotView.getText().toString().trim());
+            if ((slot >= 0) && (slot < 4)) {
+                return slot;
+            }
+        } catch (Exception ignored) {
+        }
+        setStatus("Enter book slot 0-3");
+        return -1;
+    }
+
+    private void writeBookSlotCommand(int command) {
+        int slot = getSlot();
+        if (slot >= 0) {
+            writeCommand(new byte[]{(byte) command, (byte) slot});
+        }
     }
 
     private void handleUploadResponse(byte[] value) {
@@ -609,6 +671,12 @@ public class MainActivity extends Activity {
         }
         int command = value[0] & 0xFF;
         int status = value[1] & 0xFF;
+
+        if ((command == 0x93) && (value.length >= 4)) {
+            appendLog("book slots mask=0x" + Integer.toHexString(value[2] & 0xFF)
+                    + " active=" + (value[3] == (byte) 0xFF ? "demo" : (value[3] & 0xFF)));
+            return;
+        }
 
         if ((uploadState == UPLOAD_WAIT_BEGIN) && (command == 0x90)) {
             if (status == 0) {
@@ -639,7 +707,7 @@ public class MainActivity extends Activity {
         }
         if (uploadOffset >= uploadPackage.length) {
             uploadState = UPLOAD_WAIT_END;
-            writeCommand(new byte[]{0x11});
+            handler.postDelayed(() -> writeCommand(new byte[]{0x11}), 300);
             return;
         }
 
@@ -801,11 +869,15 @@ public class MainActivity extends Activity {
 
     private void appendLog(String text) {
         runOnUiThread(() -> {
-            logView.append(text + "\n");
+            String line = logTimeFormat.format(new Date()) + "  " + text;
+            logView.append(line + "\n");
             int lines = logView.getLineCount();
             if (lines > 400) {
                 CharSequence content = logView.getText();
                 logView.setText(content.subSequence(content.length() / 2, content.length()));
+            }
+            if (logScrollView != null) {
+                logScrollView.post(() -> logScrollView.fullScroll(View.FOCUS_DOWN));
             }
         });
     }
