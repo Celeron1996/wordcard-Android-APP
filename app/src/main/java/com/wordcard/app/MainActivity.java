@@ -19,7 +19,11 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -38,10 +42,14 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.TreeSet;
 import java.util.UUID;
 
 public class MainActivity extends Activity {
@@ -52,6 +60,7 @@ public class MainActivity extends Activity {
     private static final UUID RSP_UUID = UUID.fromString("41430003-6f57-2e9b-4f1a-7c3b00005d9e");
     private static final UUID PROGRESS_UUID = UUID.fromString("41430004-6f57-2e9b-4f1a-7c3b00005d9e");
     private static final UUID INFO_UUID = UUID.fromString("41430005-6f57-2e9b-4f1a-7c3b00005d9e");
+    private static final UUID DATA_UUID = UUID.fromString("41430006-6f57-2e9b-4f1a-7c3b00005d9e");
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     private static final int REQ_PERMISSIONS = 100;
@@ -67,6 +76,7 @@ public class MainActivity extends Activity {
     private BluetoothGattCharacteristic rspChar;
     private BluetoothGattCharacteristic progressChar;
     private BluetoothGattCharacteristic infoChar;
+    private BluetoothGattCharacteristic dataChar;
 
     private boolean scanning;
     private TextView statusView;
@@ -74,6 +84,18 @@ public class MainActivity extends Activity {
     private EditText indexView;
     private CheckBox screensaverEnabledView;
     private EditText screensaverTimeoutView;
+
+    private static final int UPLOAD_IDLE = 0;
+    private static final int UPLOAD_WAIT_BEGIN = 1;
+    private static final int UPLOAD_SENDING = 2;
+    private static final int UPLOAD_WAIT_END = 3;
+    private byte[] uploadPackage;
+    private int uploadOffset;
+    private int uploadChunkLength;
+    private int uploadState = UPLOAD_IDLE;
+    private boolean uploadChunkInFlight;
+    private boolean uploadBeginWritten;
+    private boolean uploadBeginResponse;
 
     private final ScanCallback scanCallback = new ScanCallback() {
         @Override
@@ -135,8 +157,10 @@ public class MainActivity extends Activity {
             rspChar = service.getCharacteristic(RSP_UUID);
             progressChar = service.getCharacteristic(PROGRESS_UUID);
             infoChar = service.getCharacteristic(INFO_UUID);
+            dataChar = service.getCharacteristic(DATA_UUID);
             appendLog("service found, chars=" + service.getCharacteristics().size());
-            if ((cmdChar == null) || (rspChar == null) || (progressChar == null) || (infoChar == null)) {
+            if ((cmdChar == null) || (rspChar == null) || (progressChar == null) ||
+                    (infoChar == null) || (dataChar == null)) {
                 setStatus("Missing characteristic");
                 return;
             }
@@ -163,6 +187,9 @@ public class MainActivity extends Activity {
         @Override
         public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic ch, byte[] value) {
             appendLog("notify " + shortUuid(ch.getUuid()) + ": " + hex(value));
+            if (RSP_UUID.equals(ch.getUuid())) {
+                handleUploadResponse(value);
+            }
         }
 
         @Override
@@ -185,6 +212,19 @@ public class MainActivity extends Activity {
         @Override
         public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic ch, int status) {
             appendLog("write " + shortUuid(ch.getUuid()) + " status=" + status);
+            if (DATA_UUID.equals(ch.getUuid())) {
+                handleDataWrite(status);
+            } else if (CMD_UUID.equals(ch.getUuid()) && (uploadState == UPLOAD_WAIT_BEGIN)) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    uploadBeginWritten = true;
+                    if (uploadBeginResponse) {
+                        uploadState = UPLOAD_SENDING;
+                        handler.postDelayed(MainActivity.this::sendNextUploadChunk, 30);
+                    }
+                } else {
+                    abortUpload("begin write status=" + status);
+                }
+            }
         }
     };
 
@@ -319,6 +359,7 @@ public class MainActivity extends Activity {
         addWeightedButton(familiarRow, "Unmark", v -> writeFamiliar(false));
 
         addButton(root, "RESET_PROGRESS", v -> writeCommand(new byte[]{0x04}));
+        addButton(root, "Upload demo wordbook", v -> startDemoUpload());
 
         LinearLayout logRow = new LinearLayout(this);
         logRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -464,7 +505,12 @@ public class MainActivity extends Activity {
         rspChar = null;
         progressChar = null;
         infoChar = null;
+        dataChar = null;
         descriptorQueue.clear();
+        uploadState = UPLOAD_IDLE;
+        uploadChunkInFlight = false;
+        uploadBeginWritten = false;
+        uploadBeginResponse = false;
     }
 
     private void readCharacteristic(BluetoothGattCharacteristic ch) {
@@ -528,6 +574,221 @@ public class MainActivity extends Activity {
 
     private void setStatus(String text) {
         runOnUiThread(() -> statusView.setText(text));
+    }
+
+    private void startDemoUpload() {
+        if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
+            setStatus("Not connected");
+            return;
+        }
+        if (uploadState != UPLOAD_IDLE) {
+            setStatus("Upload already in progress");
+            return;
+        }
+        byte[] data;
+        try {
+            data = buildDemoPackage();
+        } catch (Exception e) {
+            appendLog("build package failed: " + e);
+            return;
+        }
+        uploadPackage = data;
+        uploadOffset = 0;
+        uploadChunkInFlight = false;
+        uploadBeginWritten = false;
+        uploadBeginResponse = false;
+        uploadState = UPLOAD_WAIT_BEGIN;
+        appendLog("upload package: " + data.length + " bytes");
+        writeCommand(new byte[]{0x10, (byte) (data.length & 0xFF),
+                (byte) ((data.length >> 8) & 0xFF)});
+    }
+
+    private void handleUploadResponse(byte[] value) {
+        if ((value == null) || (value.length < 2)) {
+            return;
+        }
+        int command = value[0] & 0xFF;
+        int status = value[1] & 0xFF;
+
+        if ((uploadState == UPLOAD_WAIT_BEGIN) && (command == 0x90)) {
+            if (status == 0) {
+                uploadBeginResponse = true;
+                if (uploadBeginWritten) {
+                    uploadState = UPLOAD_SENDING;
+                    handler.postDelayed(this::sendNextUploadChunk, 30);
+                }
+            } else {
+                abortUpload("begin rejected");
+            }
+        } else if ((uploadState == UPLOAD_WAIT_END) && (command == 0x91)) {
+            uploadState = UPLOAD_IDLE;
+            uploadChunkInFlight = false;
+            if (status == 0) {
+                setStatus("Wordbook uploaded");
+                appendLog("wordbook upload complete");
+                writeCommand(new byte[]{0x01});
+            } else {
+                appendLog("wordbook upload rejected");
+            }
+        }
+    }
+
+    private void sendNextUploadChunk() {
+        if (uploadState != UPLOAD_SENDING) {
+            return;
+        }
+        if (uploadOffset >= uploadPackage.length) {
+            uploadState = UPLOAD_WAIT_END;
+            writeCommand(new byte[]{0x11});
+            return;
+        }
+
+        int length = Math.min(20, uploadPackage.length - uploadOffset);
+        byte[] chunk = Arrays.copyOfRange(uploadPackage, uploadOffset,
+                uploadOffset + length);
+        uploadChunkLength = length;
+        uploadChunkInFlight = true;
+        dataChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        dataChar.setValue(chunk);
+        try {
+            if (!gatt.writeCharacteristic(dataChar)) {
+                uploadChunkInFlight = false;
+                abortUpload("data write returned false");
+            }
+        } catch (SecurityException e) {
+            uploadChunkInFlight = false;
+            abortUpload("data write exception");
+        }
+    }
+
+    private void handleDataWrite(int status) {
+        if ((uploadState != UPLOAD_SENDING) || !uploadChunkInFlight) {
+            return;
+        }
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            uploadChunkInFlight = false;
+            abortUpload("data write status=" + status);
+            return;
+        }
+        uploadOffset += uploadChunkLength;
+        uploadChunkInFlight = false;
+        if ((uploadOffset % 200) == 0) {
+            appendLog("uploaded " + uploadOffset + "/" + uploadPackage.length);
+        }
+        handler.postDelayed(this::sendNextUploadChunk, 20);
+    }
+
+    private void abortUpload(String reason) {
+        if (uploadState == UPLOAD_IDLE) {
+            return;
+        }
+        uploadState = UPLOAD_IDLE;
+        uploadChunkInFlight = false;
+        uploadBeginWritten = false;
+        uploadBeginResponse = false;
+        appendLog("upload aborted: " + reason);
+        if ((gatt != null) && (cmdChar != null)) {
+            writeCommand(new byte[]{0x12});
+        }
+    }
+
+    private byte[] buildDemoPackage() {
+        String[][] words = {
+                {"apple", "/ˈæpl/", "n. 苹果"},
+                {"book", "/bʊk/", "n. 书；书籍"},
+                {"computer", "/kəmˈpjuːtə/", "n. 电脑；计算机"},
+                {"water", "/ˈwɔːtə/", "n. 水"},
+                {"friend", "/frend/", "n. 朋友"},
+                {"study", "/ˈstʌdi/", "v. 学习；研究"},
+                {"happy", "/ˈhæpi/", "adj. 高兴的；快乐的"},
+                {"music", "/ˈmjuːzɪk/", "n. 音乐"}
+        };
+
+        TreeSet<Integer> codepoints = new TreeSet<>();
+        for (String[] word : words) {
+            String all = word[0] + word[1] + word[2];
+            for (int i = 0; i < all.length(); ) {
+                int cp = all.codePointAt(i);
+                if (cp >= 0x2E80) {
+                    codepoints.add(cp);
+                }
+                i += Character.charCount(cp);
+            }
+        }
+
+        if (codepoints.size() > 256) {
+            throw new IllegalStateException("too many glyphs");
+        }
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write('W');
+        out.write('C');
+        out.write('B');
+        out.write('1');
+        writeU16(out, 1);
+        writeU16(out, words.length);
+        writeU16(out, codepoints.size());
+        writeU16(out, 0);
+
+        for (String[] word : words) {
+            writeUtf8(out, word[0]);
+            writeUtf8(out, word[1]);
+            writeUtf8(out, word[2]);
+        }
+
+        for (int cp : codepoints) {
+            writeU32(out, cp);
+            out.write(16);
+            out.write(16);
+            out.write(16);
+            out.write(0);
+            byte[] bitmap = renderGlyph(cp);
+            out.write(bitmap, 0, bitmap.length);
+        }
+
+        appendLog("package: words=" + words.length + " glyphs=" + codepoints.size());
+        return out.toByteArray();
+    }
+
+    private byte[] renderGlyph(int codepoint) {
+        Bitmap bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(Color.BLACK);
+        paint.setTextSize(15f);
+        paint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        paint.setTextAlign(Paint.Align.CENTER);
+        canvas.drawText(new String(Character.toChars(codepoint)), 8f, 13f, paint);
+
+        byte[] packed = new byte[32];
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                int pixel = bitmap.getPixel(x, y);
+                if (Color.alpha(pixel) > 80) {
+                    packed[y * 2 + (x / 8)] |= (byte) (0x80 >> (x % 8));
+                }
+            }
+        }
+        bitmap.recycle();
+        return packed;
+    }
+
+    private static void writeUtf8(ByteArrayOutputStream out, String text) {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        out.write(bytes, 0, bytes.length);
+        out.write(0);
+    }
+
+    private static void writeU16(ByteArrayOutputStream out, int value) {
+        out.write(value & 0xFF);
+        out.write((value >> 8) & 0xFF);
+    }
+
+    private static void writeU32(ByteArrayOutputStream out, int value) {
+        out.write(value & 0xFF);
+        out.write((value >> 8) & 0xFF);
+        out.write((value >> 16) & 0xFF);
+        out.write((value >> 24) & 0xFF);
     }
 
     private void copyLog() {

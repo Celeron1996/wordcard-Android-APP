@@ -17,12 +17,15 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - 重置进度
 - 配置屏保开关和超时（`GET/SET_SCREENSAVER`）
 - 立即进入屏保（`ENTER_SCREENSAVER`）
+- 上传内置 8 词示例词书（含 APP 生成的 16×16 中文字库）
 - 日志框支持 Copy log / Clear log
 - 连接期间保持屏幕常亮并请求高优先级连接
 
 模式切换已移到设备端（长按 × 3 秒），APP 不再发送模式命令。
 
-当前是 BLE 协议测试界面，不是最终词书管理 UI。
+词书上传走 `Data` 特征 `41430006-...`，每次 20 字节、写响应确认；
+上传包格式见固件仓库 `software/README.md`。当前是 BLE 协议测试界面，
+不是最终词书管理 UI。
 
 ## BLE UUID
 
@@ -31,6 +34,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - Response: `41430003-...`
 - Progress: `41430004-...`
 - Info: `41430005-...`
+- Data: `41430006-...`
 
 命令定义见固件仓库 `software/README.md`。
 
