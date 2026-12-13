@@ -611,6 +611,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void writeCommandNoResponse(byte[] data) {
+        if ((gatt == null) || (cmdChar == null)) {
+            setStatus("Not connected");
+            return;
+        }
+        try {
+            cmdChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+            cmdChar.setValue(data);
+            if (!gatt.writeCharacteristic(cmdChar)) {
+                appendLog("write-no-rsp returned false: " + hex(data));
+            } else {
+                appendLog("write cmd (no response): " + hex(data));
+            }
+        } catch (SecurityException e) {
+            appendLog("write-no-rsp: " + e);
+        }
+    }
+
     private void setStatus(String text) {
         runOnUiThread(() -> statusView.setText(text));
     }
@@ -707,7 +725,7 @@ public class MainActivity extends Activity {
         }
         if (uploadOffset >= uploadPackage.length) {
             uploadState = UPLOAD_WAIT_END;
-            handler.postDelayed(() -> writeCommand(new byte[]{0x11}), 300);
+            writeCommandNoResponse(new byte[]{0x11});
             return;
         }
 
