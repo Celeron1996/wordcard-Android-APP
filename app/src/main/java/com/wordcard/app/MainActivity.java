@@ -725,7 +725,7 @@ public class MainActivity extends Activity {
         }
         if (uploadOffset >= uploadPackage.length) {
             uploadState = UPLOAD_WAIT_END;
-            writeCommandNoResponse(new byte[]{0x11});
+            handler.postDelayed(() -> writeCommandNoResponse(new byte[]{0x11}), 120);
             return;
         }
 
@@ -733,35 +733,29 @@ public class MainActivity extends Activity {
         byte[] chunk = Arrays.copyOfRange(uploadPackage, uploadOffset,
                 uploadOffset + length);
         uploadChunkLength = length;
-        uploadChunkInFlight = true;
-        dataChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        uploadOffset += length;
+        dataChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
         dataChar.setValue(chunk);
         try {
             if (!gatt.writeCharacteristic(dataChar)) {
-                uploadChunkInFlight = false;
                 abortUpload("data write returned false");
+                return;
             }
         } catch (SecurityException e) {
-            uploadChunkInFlight = false;
             abortUpload("data write exception");
-        }
-    }
-
-    private void handleDataWrite(int status) {
-        if ((uploadState != UPLOAD_SENDING) || !uploadChunkInFlight) {
             return;
         }
-        if (status != BluetoothGatt.GATT_SUCCESS) {
-            uploadChunkInFlight = false;
-            abortUpload("data write status=" + status);
-            return;
-        }
-        uploadOffset += uploadChunkLength;
-        uploadChunkInFlight = false;
         if ((uploadOffset % 200) == 0) {
             appendLog("uploaded " + uploadOffset + "/" + uploadPackage.length);
         }
-        handler.postDelayed(this::sendNextUploadChunk, 20);
+        if (uploadOffset >= uploadPackage.length) {
+            appendLog("uploaded " + uploadOffset + "/" + uploadPackage.length);
+        }
+        handler.postDelayed(this::sendNextUploadChunk, 40);
+    }
+
+    private void handleDataWrite(int status) {
+        /* Data chunks use write-without-response; no per-chunk callback is required. */
     }
 
     private void abortUpload(String reason) {
