@@ -15,6 +15,8 @@ import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanRecord;
 import android.bluetooth.le.ScanResult;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -32,6 +34,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -291,6 +294,12 @@ public class MainActivity extends Activity {
 
         addButton(root, "RESET_PROGRESS", v -> writeCommand(new byte[]{0x04}));
 
+        LinearLayout logRow = new LinearLayout(this);
+        logRow.setOrientation(LinearLayout.HORIZONTAL);
+        root.addView(logRow);
+        addWeightedButton(logRow, "Copy log", v -> copyLog());
+        addWeightedButton(logRow, "Clear log", v -> logView.setText(""));
+
         logView = new TextView(this);
         logView.setTextSize(11);
         logView.setTypeface(android.graphics.Typeface.MONOSPACE);
@@ -479,6 +488,14 @@ public class MainActivity extends Activity {
 
     private void setStatus(String text) {
         runOnUiThread(() -> statusView.setText(text));
+    }
+
+    private void copyLog() {
+        ClipboardManager manager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (manager != null) {
+            manager.setPrimaryClip(ClipData.newPlainText("WordCard log", logView.getText()));
+            Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void appendLog(String text) {
