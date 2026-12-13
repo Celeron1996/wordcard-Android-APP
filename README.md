@@ -13,9 +13,14 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - 发现自定义服务并订阅 Response / Progress 通知
 - 读取 Info / Progress
 - 发送 `GET_INFO`、`GET_PROGRESS`
-- 切换背单词 / 刷词模式
 - 标记 / 取消熟悉指定词
 - 重置进度
+- 配置屏保开关和超时（`GET/SET_SCREENSAVER`）
+- 立即进入屏保（`ENTER_SCREENSAVER`）
+- 日志框支持 Copy log / Clear log
+- 连接期间保持屏幕常亮并请求高优先级连接
+
+模式切换已移到设备端（长按 × 3 秒），APP 不再发送模式命令。
 
 当前是 BLE 协议测试界面，不是最终词书管理 UI。
 

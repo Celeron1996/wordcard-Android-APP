@@ -29,7 +29,9 @@ import android.text.method.ScrollingMovementMethod;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -70,6 +72,8 @@ public class MainActivity extends Activity {
     private TextView statusView;
     private TextView logView;
     private EditText indexView;
+    private CheckBox screensaverEnabledView;
+    private EditText screensaverTimeoutView;
 
     private final ScanCallback scanCallback = new ScanCallback() {
         @Override
@@ -135,6 +139,11 @@ public class MainActivity extends Activity {
             if ((cmdChar == null) || (rspChar == null) || (progressChar == null) || (infoChar == null)) {
                 setStatus("Missing characteristic");
                 return;
+            }
+            try {
+                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+            } catch (SecurityException e) {
+                appendLog("requestConnectionPriority: " + e);
             }
             setStatus("Enabling notifications...");
             descriptorQueue.clear();
@@ -214,6 +223,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         buildUi();
 
         BluetoothManager manager = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
@@ -271,11 +281,27 @@ public class MainActivity extends Activity {
         addWeightedButton(cmdRow, "GET_INFO", v -> writeCommand(new byte[]{0x01}));
         addWeightedButton(cmdRow, "GET_PROGRESS", v -> writeCommand(new byte[]{0x02}));
 
-        LinearLayout modeRow = new LinearLayout(this);
-        modeRow.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(modeRow);
-        addWeightedButton(modeRow, "Mode: Study", v -> writeCommand(new byte[]{0x05, 0x00}));
-        addWeightedButton(modeRow, "Mode: Browse", v -> writeCommand(new byte[]{0x05, 0x01}));
+        addButton(root, "ENTER_SCREENSAVER", v -> writeCommand(new byte[]{0x06}));
+
+        LinearLayout saverRow = new LinearLayout(this);
+        saverRow.setOrientation(LinearLayout.HORIZONTAL);
+        saverRow.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(saverRow);
+
+        screensaverEnabledView = new CheckBox(this);
+        screensaverEnabledView.setText("屏保");
+        screensaverEnabledView.setChecked(true);
+        saverRow.addView(screensaverEnabledView);
+
+        screensaverTimeoutView = new EditText(this);
+        screensaverTimeoutView.setHint("秒");
+        screensaverTimeoutView.setInputType(InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams timeoutParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        saverRow.addView(screensaverTimeoutView, timeoutParams);
+
+        addWeightedButton(saverRow, "SET_SCREENSAVER", v -> writeScreensaverConfig());
+        addWeightedButton(saverRow, "GET_SCREENSAVER", v -> writeCommand(new byte[]{0x07}));
 
         LinearLayout familiarRow = new LinearLayout(this);
         familiarRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -466,6 +492,20 @@ public class MainActivity extends Activity {
         byte lo = (byte) (index & 0xFF);
         byte hi = (byte) ((index >> 8) & 0xFF);
         writeCommand(new byte[]{0x03, lo, hi, (byte) (value ? 1 : 0)});
+    }
+
+    private void writeScreensaverConfig() {
+        int timeout;
+        try {
+            timeout = Integer.parseInt(screensaverTimeoutView.getText().toString().trim());
+        } catch (Exception e) {
+            setStatus("Enter screensaver timeout in seconds");
+            return;
+        }
+        byte lo = (byte) (timeout & 0xFF);
+        byte hi = (byte) ((timeout >> 8) & 0xFF);
+        writeCommand(new byte[]{0x08, (byte) (screensaverEnabledView.isChecked() ? 1 : 0),
+                lo, hi});
     }
 
     private void writeCommand(byte[] data) {
