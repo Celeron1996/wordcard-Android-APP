@@ -7,26 +7,51 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - Build: Android Studio / Gradle 9.1.0 / AGP 9.0.1
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
 
-## 功能
+## 功能（v0.8）
 
-- 扫描并连接 `WordCard`
-- 发现自定义服务并订阅 Response / Progress 通知
-- 读取 Info / Progress
-- 发送 `GET_INFO`、`GET_PROGRESS`
-- 标记 / 取消熟悉指定词
-- 重置进度
-- 配置屏保开关和超时（`GET/SET_SCREENSAVER`）
-- 立即进入屏保（`ENTER_SCREENSAVER`）
-- 下载内置 8 词示例词书（固件自动选择空闲槽位，空间不足时拒绝）
-- 获取词书列表（显示各词书词数）并删除所选词书；所有已下载词书在固件端自动合并参与学习
+- 扫描并自动连接 `WordCard`，发现自定义服务并订阅 Response / Progress 通知
+- 连接后自动刷新设备状态、屏保配置和词书列表，实时显示词数、进度、熟悉数、模式
+- 词书管理：
+  - 下载内置 8 词示例词书（带标题）
+  - 导入 JSON / CSV 词书文件并下载到设备（自动生成 16×16 中文字形，校验 32 词 / 256 字形 / 16 KB 限制）
+  - 获取词书列表并按标题显示各词书（通过 `GET_BOOK_TITLE` 分片读取），删除所选词书
+  - 所有已下载词书在固件端自动合并参与学习；排除词书需通过 APP 删除
+- 设备控制：刷新进度、重置进度、立即进入屏保、配置屏保开关和超时
+- 高级/调试控制（默认折叠）：读取 Info / Progress 特征、标记/取消熟悉指定词
 - 日志框支持 Copy log / Clear log，每行带时间戳，日志区独立上下滚动
 - 连接期间保持屏幕常亮并请求高优先级连接
 
 模式切换已移到设备端（长按 × 3 秒），APP 不再发送模式命令。
 
+### JSON 词书格式
+
+```json
+{
+  "title": "四级核心词汇",
+  "words": [
+    {"word": "apple", "phonetic": "/ˈæpl/", "meaning": "n. 苹果"}
+  ]
+}
+```
+
+也支持省略 `title`（使用文件名）、顶层为词条数组，以及每项为
+`["word", "phonetic", "meaning"]` 或 `["word", "meaning"]` 的数组形式；
+`meaning` 中的汉字会自动生成中文字形。
+
+### CSV 词书格式
+
+```csv
+word,phonetic,meaning
+apple,/ˈæpl/,n. 苹果
+book,/bʊk/,n. 书；书籍
+```
+
+支持 UTF-8（可带 BOM）、RFC4180 引号字段、逗号分隔；表头可省略（默认按
+`word,phonetic,meaning` 或两列 `word,meaning` 解析），也识别常见中文表头
+`单词/音标/释义`。词书标题取文件名（去掉扩展名）。
+
 词书下载走 `Data` 特征 `41430006-...`，MTU 协商后每次最多 240 字节、write with response、
-40 ms 间隔；上传包格式见固件仓库 `software/README.md`。APP 端词书操作仅保留“下载词书”和
-“获取词书列表后删除指定词书”；当前仍是 BLE 协议测试界面。
+40 ms 间隔；上传包为 WCB 版本 2（头部后带 UTF-8 标题），格式见固件仓库 `software/README.md`。
 
 ## BLE UUID
 

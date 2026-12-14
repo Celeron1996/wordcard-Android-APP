@@ -18,16 +18,20 @@ import android.bluetooth.le.ScanResult;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -43,7 +47,11 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
@@ -67,7 +75,13 @@ public class MainActivity extends Activity {
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     private static final int REQ_PERMISSIONS = 100;
-    private static final String APP_VERSION = "0.7";
+    private static final int REQ_PICK_JSON = 201;
+    private static final int REQ_PICK_CSV = 202;
+    private static final String APP_VERSION = "0.8";
+
+    private static final int MAX_WORDS_PER_BOOK = 32;
+    private static final int MAX_GLYPHS_PER_BOOK = 256;
+    private static final int MAX_PACKAGE_BYTES = 16384;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ArrayDeque<BluetoothGattCharacteristic> descriptorQueue = new ArrayDeque<>();
@@ -84,6 +98,8 @@ public class MainActivity extends Activity {
 
     private boolean scanning;
     private TextView statusView;
+    private TextView deviceSummaryView;
+    private TextView bookSummaryView;
     private TextView logView;
     private ScrollView logScrollView;
     private EditText indexView;
@@ -91,9 +107,13 @@ public class MainActivity extends Activity {
     private ArrayAdapter<String> bookAdapter;
     private final List<Integer> bookSlots = new ArrayList<>();
     private final List<String> bookLabels = new ArrayList<>();
-    private boolean bookListLoaded;
+    private final int[] bookCounts = new int[4];
+    private final String[] bookTitles = new String[]{"", "", "", ""};
+    private volatile boolean bookListLoaded;
     private CheckBox screensaverEnabledView;
     private EditText screensaverTimeoutView;
+    private Button advancedToggle;
+    private LinearLayout advancedPanel;
     private final SimpleDateFormat logTimeFormat =
             new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
 
@@ -111,6 +131,19 @@ public class MainActivity extends Activity {
     private int currentMtu = 23;
     private boolean servicesRequested;
 
+    private final ArrayDeque<Integer> titleQueue = new ArrayDeque<>();
+    private int titleSlot = -1;
+    private int titleTotal;
+    private int titleOffset;
+    private ByteArrayOutputStream titleBytes;
+    private boolean autoRefreshStarted;
+    private int connectRefreshStep;
+
+    private static class ImportedBook {
+        String title;
+        final List<String[]> words = new ArrayList<>();
+    }
+
     private final ScanCallback scanCallback = new ScanCallback() {
         @Override
         public void onScanResult(int callbackType, ScanResult result) {
@@ -125,8 +158,9 @@ public class MainActivity extends Activity {
             if (DEVICE_NAME.equals(name)) {
                 target = result.getDevice();
                 stopScan();
-                setStatus("Found " + DEVICE_NAME + " " + target.getAddress());
+                setStatus("Found " + DEVICE_NAME + " " + target.getAddress() + ", connecting...");
                 appendLog("scan: " + target.getAddress() + " rssi=" + result.getRssi());
+                handler.post(MainActivity.this::connect);
             }
         }
 
@@ -228,7 +262,9 @@ public class MainActivity extends Activity {
             }
             appendLog("notify " + shortUuid(ch.getUuid()) + ": " + hex(value));
             if (RSP_UUID.equals(ch.getUuid())) {
-                handleUploadResponse(value);
+                handleResponse(value);
+            } else if (PROGRESS_UUID.equals(ch.getUuid())) {
+                handleProgress(value);
             }
         }
 
@@ -276,6 +312,7 @@ public class MainActivity extends Activity {
         if (ch == null) {
             setStatus("Ready: notifications enabled");
             appendLog("READY");
+            updateDeviceSummary("已连接，正在读取设备状态...");
             if (gatt != null) {
                 try {
                     boolean requested = gatt.requestMtu(247);
@@ -284,6 +321,7 @@ public class MainActivity extends Activity {
                     appendLog("requestMtu: " + e);
                 }
             }
+            handler.postDelayed(this::startAutoRefresh, 300);
             return;
         }
         if (gatt == null) {
@@ -311,6 +349,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void startAutoRefresh() {
+        if (autoRefreshStarted || (gatt == null) || (cmdChar == null) ||
+                (uploadState != UPLOAD_IDLE)) {
+            return;
+        }
+        autoRefreshStarted = true;
+        connectRefreshStep = 1;
+        writeCommand(new byte[]{0x02});
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -335,6 +383,10 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
     private void buildUi() {
         LinearLayout screen = new LinearLayout(this);
         screen.setOrientation(LinearLayout.VERTICAL);
@@ -343,7 +395,7 @@ public class MainActivity extends Activity {
         ScrollView controlsScroll = new ScrollView(this);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(28, 24, 28, 16);
+        root.setPadding(dp(20), dp(16), dp(20), dp(12));
         controlsScroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -351,79 +403,56 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         TextView title = new TextView(this);
-        title.setText("WordCard BLE Test");
-        title.setTextSize(24);
+        title.setText("WordCard");
+        title.setTextSize(26);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER_HORIZONTAL);
         root.addView(title);
 
         statusView = new TextView(this);
         statusView.setText("Starting...");
         statusView.setTextSize(14);
-        statusView.setPadding(0, 12, 0, 12);
+        statusView.setPadding(0, dp(6), 0, dp(4));
         root.addView(statusView);
 
-        addButton(root, "Scan for WordCard", v -> startScan());
-        addButton(root, "Connect", v -> connect());
-        addButton(root, "Disconnect", v -> closeGatt());
+        addSectionTitle(root, "连接");
+        LinearLayout connRow = addRow(root);
+        addWeightedButton(connRow, "扫描并连接", v -> startScan());
+        addWeightedButton(connRow, "重新连接", v -> connect());
+        addWeightedButton(connRow, "断开", v -> closeGatt());
 
-        LinearLayout readRow = new LinearLayout(this);
-        readRow.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(readRow);
-        addWeightedButton(readRow, "Read Info", v -> readCharacteristic(infoChar));
-        addWeightedButton(readRow, "Read Progress", v -> readCharacteristic(progressChar));
+        addSectionTitle(root, "设备状态");
+        deviceSummaryView = new TextView(this);
+        deviceSummaryView.setText("尚未连接");
+        deviceSummaryView.setTextSize(14);
+        deviceSummaryView.setPadding(0, dp(4), 0, dp(4));
+        root.addView(deviceSummaryView);
 
-        LinearLayout cmdRow = new LinearLayout(this);
-        cmdRow.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(cmdRow);
-        addWeightedButton(cmdRow, "GET_INFO", v -> writeCommand(new byte[]{0x01}));
-        addWeightedButton(cmdRow, "GET_PROGRESS", v -> writeCommand(new byte[]{0x02}));
+        LinearLayout statusRow = addRow(root);
+        addWeightedButton(statusRow, "刷新进度", v -> writeCommand(new byte[]{0x02}));
+        addWeightedButton(statusRow, "重置进度", v -> writeCommand(new byte[]{0x04}));
+        addWeightedButton(statusRow, "进入屏保", v -> writeCommand(new byte[]{0x06}));
 
-        addButton(root, "ENTER_SCREENSAVER", v -> writeCommand(new byte[]{0x06}));
+        addSectionTitle(root, "词书管理");
+        bookSummaryView = new TextView(this);
+        bookSummaryView.setText("连接后自动获取词书列表");
+        bookSummaryView.setTextSize(14);
+        bookSummaryView.setPadding(0, dp(4), 0, dp(4));
+        root.addView(bookSummaryView);
 
-        LinearLayout saverRow = new LinearLayout(this);
-        saverRow.setOrientation(LinearLayout.HORIZONTAL);
-        saverRow.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(saverRow);
+        addHint(root, "所有已下载词书会自动合并参与学习；如需排除某本词书请删除它。"
+                + "单本上限 32 词 / 256 字形 / 16 KB。");
 
-        screensaverEnabledView = new CheckBox(this);
-        screensaverEnabledView.setText("屏保");
-        screensaverEnabledView.setChecked(true);
-        saverRow.addView(screensaverEnabledView);
+        LinearLayout bookActionRow1 = addRow(root);
+        addWeightedButton(bookActionRow1, "下载示例词书", v -> startDemoUpload());
+        addWeightedButton(bookActionRow1, "导入 JSON", v -> pickImportFile(true));
 
-        screensaverTimeoutView = new EditText(this);
-        screensaverTimeoutView.setHint("秒");
-        screensaverTimeoutView.setInputType(InputType.TYPE_CLASS_NUMBER);
-        LinearLayout.LayoutParams timeoutParams = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        saverRow.addView(screensaverTimeoutView, timeoutParams);
+        LinearLayout bookActionRow2 = addRow(root);
+        addWeightedButton(bookActionRow2, "导入 CSV", v -> pickImportFile(false));
+        addWeightedButton(bookActionRow2, "刷新词书列表", v -> writeCommand(new byte[]{0x13}));
 
-        addWeightedButton(saverRow, "SET_SCREENSAVER", v -> writeScreensaverConfig());
-        addWeightedButton(saverRow, "GET_SCREENSAVER", v -> writeCommand(new byte[]{0x07}));
-
-        LinearLayout familiarRow = new LinearLayout(this);
-        familiarRow.setOrientation(LinearLayout.HORIZONTAL);
-        familiarRow.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(familiarRow);
-
-        indexView = new EditText(this);
-        indexView.setHint("index");
-        indexView.setInputType(InputType.TYPE_CLASS_NUMBER);
-        LinearLayout.LayoutParams indexParams = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        familiarRow.addView(indexView, indexParams);
-
-        addWeightedButton(familiarRow, "Mark", v -> writeFamiliar(true));
-        addWeightedButton(familiarRow, "Unmark", v -> writeFamiliar(false));
-
-        addButton(root, "RESET_PROGRESS", v -> writeCommand(new byte[]{0x04}));
-
-        addButton(root, "下载示例词书", v -> startDemoUpload());
-        addButton(root, "获取词书列表", v -> writeCommand(new byte[]{0x13}));
-
-        LinearLayout bookRow = new LinearLayout(this);
-        bookRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout bookRow = addRow(root);
         bookRow.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(bookRow);
 
         bookSpinner = new Spinner(this);
         bookAdapter = new ArrayAdapter<>(this,
@@ -437,27 +466,96 @@ public class MainActivity extends Activity {
 
         addWeightedButton(bookRow, "删除所选词书", v -> deleteSelectedBook());
 
+        addHint(root, "JSON: {\"title\":\"词书标题\",\"words\":[{\"word\":\"apple\","
+                + "\"phonetic\":\"/ˈæpl/\",\"meaning\":\"n. 苹果\"}]}\n"
+                + "CSV: word,phonetic,meaning（首行可为表头，支持带引号字段）");
+
+        addSectionTitle(root, "屏保设置");
+        LinearLayout saverRow = new LinearLayout(this);
+        saverRow.setOrientation(LinearLayout.HORIZONTAL);
+        saverRow.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(saverRow);
+
+        screensaverEnabledView = new CheckBox(this);
+        screensaverEnabledView.setText("自动屏保");
+        screensaverEnabledView.setChecked(true);
+        saverRow.addView(screensaverEnabledView);
+
+        screensaverTimeoutView = new EditText(this);
+        screensaverTimeoutView.setHint("超时（秒）");
+        screensaverTimeoutView.setInputType(InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams timeoutParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        saverRow.addView(screensaverTimeoutView, timeoutParams);
+
+        LinearLayout saverButtons = addRow(root);
+        addWeightedButton(saverButtons, "设置屏保", v -> writeScreensaverConfig());
+        addWeightedButton(saverButtons, "读取屏保配置", v -> writeCommand(new byte[]{0x07}));
+
+        advancedToggle = new Button(this);
+        advancedToggle.setText("显示高级/调试控制");
+        advancedToggle.setAllCaps(false);
+        advancedToggle.setOnClickListener(v -> {
+            boolean show = advancedPanel.getVisibility() != View.VISIBLE;
+            advancedPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+            advancedToggle.setText(show ? "隐藏高级/调试控制" : "显示高级/调试控制");
+        });
+        LinearLayout.LayoutParams toggleParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        toggleParams.topMargin = dp(14);
+        root.addView(advancedToggle, toggleParams);
+
+        advancedPanel = new LinearLayout(this);
+        advancedPanel.setOrientation(LinearLayout.VERTICAL);
+        advancedPanel.setVisibility(View.GONE);
+        root.addView(advancedPanel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout readRow = addRow(advancedPanel);
+        addWeightedButton(readRow, "Read Info", v -> readCharacteristic(infoChar));
+        addWeightedButton(readRow, "Read Progress", v -> readCharacteristic(progressChar));
+
+        LinearLayout familiarRow = addRow(advancedPanel);
+        familiarRow.setGravity(Gravity.CENTER_VERTICAL);
+        indexView = new EditText(this);
+        indexView.setHint("词序号（从 0 开始）");
+        indexView.setInputType(InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams indexParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        familiarRow.addView(indexView, indexParams);
+        addWeightedButton(familiarRow, "标记熟悉", v -> writeFamiliar(true));
+        addWeightedButton(familiarRow, "取消熟悉", v -> writeFamiliar(false));
+
         LinearLayout logSection = new LinearLayout(this);
         logSection.setOrientation(LinearLayout.VERTICAL);
-        logSection.setPadding(28, 8, 28, 20);
+        logSection.setPadding(dp(20), dp(8), dp(20), dp(16));
 
         LinearLayout logRow = new LinearLayout(this);
         logRow.setOrientation(LinearLayout.HORIZONTAL);
+        logRow.setGravity(Gravity.CENTER_VERTICAL);
         logSection.addView(logRow);
+        TextView logTitle = new TextView(this);
+        logTitle.setText("日志");
+        logTitle.setTextSize(14);
+        logTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        logRow.addView(logTitle, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         addWeightedButton(logRow, "Copy log", v -> copyLog());
         addWeightedButton(logRow, "Clear log", v -> logView.setText(""));
 
         logScrollView = new ScrollView(this);
         logView = new TextView(this);
         logView.setTextSize(11);
-        logView.setTypeface(android.graphics.Typeface.MONOSPACE);
+        logView.setTypeface(Typeface.MONOSPACE);
         logView.setTextIsSelectable(true);
         logView.setBackgroundColor(Color.rgb(245, 245, 245));
-        logView.setPadding(16, 12, 16, 12);
+        logView.setPadding(dp(10), dp(8), dp(10), dp(8));
         logScrollView.addView(logView, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        int logHeight = (int) (220 * getResources().getDisplayMetrics().density);
+        int logHeight = dp(200);
         logSection.addView(logScrollView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, logHeight));
 
@@ -466,16 +564,45 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
-    private void addButton(LinearLayout parent, String text, View.OnClickListener listener) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setAllCaps(false);
-        button.setOnClickListener(listener);
+    private void addSectionTitle(LinearLayout parent, String text) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(15);
+        view.setTypeface(Typeface.DEFAULT_BOLD);
+        view.setTextColor(Color.rgb(40, 40, 40));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.topMargin = 8;
-        parent.addView(button, params);
+        params.topMargin = dp(16);
+        params.bottomMargin = dp(2);
+        parent.addView(view, params);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.rgb(220, 220, 220));
+        LinearLayout.LayoutParams dividerParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.5f)));
+        dividerParams.bottomMargin = dp(2);
+        parent.addView(divider, dividerParams);
+    }
+
+    private void addHint(LinearLayout parent, String text) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(11);
+        view.setTextColor(Color.rgb(110, 110, 110));
+        view.setPadding(0, dp(2), 0, dp(2));
+        parent.addView(view, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private LinearLayout addRow(LinearLayout parent) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        parent.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
     }
 
     private void addWeightedButton(LinearLayout parent, String text, View.OnClickListener listener) {
@@ -485,9 +612,9 @@ public class MainActivity extends Activity {
         button.setOnClickListener(listener);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        params.topMargin = 8;
-        params.leftMargin = 4;
-        params.rightMargin = 4;
+        params.topMargin = dp(6);
+        params.leftMargin = dp(2);
+        params.rightMargin = dp(2);
         parent.addView(button, params);
     }
 
@@ -537,9 +664,10 @@ public class MainActivity extends Activity {
             setStatus("BLE scanner unavailable");
             return;
         }
+        closeGatt();
         target = null;
         scanning = true;
-        setStatus("Scanning...");
+        setStatus("Scanning for WordCard...");
         try {
             scanner.startScan(scanCallback);
             handler.postDelayed(this::stopScan, 8000);
@@ -562,7 +690,7 @@ public class MainActivity extends Activity {
 
     private void connect() {
         if (target == null) {
-            setStatus("Scan first");
+            setStatus("请先扫描 WordCard");
             return;
         }
         if (!hasPermissions()) {
@@ -601,11 +729,38 @@ public class MainActivity extends Activity {
         currentMtu = 23;
         servicesRequested = false;
         bookListLoaded = false;
+        autoRefreshStarted = false;
+        connectRefreshStep = 0;
+        clearTitleFetch();
+        Arrays.fill(bookTitles, "");
+        Arrays.fill(bookCounts, 0);
+        bookSlots.clear();
+        bookLabels.clear();
+        if (bookAdapter != null) {
+            runOnUiThread(() -> {
+                bookLabels.add("暂无词书");
+                bookAdapter.notifyDataSetChanged();
+                if (bookSummaryView != null) {
+                    bookSummaryView.setText("连接后自动获取词书列表");
+                }
+                if (deviceSummaryView != null) {
+                    deviceSummaryView.setText("尚未连接");
+                }
+            });
+        }
+    }
+
+    private void clearTitleFetch() {
+        titleQueue.clear();
+        titleSlot = -1;
+        titleTotal = 0;
+        titleOffset = 0;
+        titleBytes = null;
     }
 
     private void readCharacteristic(BluetoothGattCharacteristic ch) {
         if ((gatt == null) || (ch == null)) {
-            setStatus("Not connected / characteristic missing");
+            setStatus("未连接或特征不存在");
             return;
         }
         try {
@@ -622,7 +777,11 @@ public class MainActivity extends Activity {
         try {
             index = Integer.parseInt(indexView.getText().toString().trim());
         } catch (Exception e) {
-            setStatus("Enter a word index first");
+            setStatus("请输入词序号");
+            return;
+        }
+        if (index < 0) {
+            setStatus("词序号不能为负");
             return;
         }
         byte lo = (byte) (index & 0xFF);
@@ -635,7 +794,11 @@ public class MainActivity extends Activity {
         try {
             timeout = Integer.parseInt(screensaverTimeoutView.getText().toString().trim());
         } catch (Exception e) {
-            setStatus("Enter screensaver timeout in seconds");
+            setStatus("请输入屏保超时秒数");
+            return;
+        }
+        if (timeout < 10 || timeout > 86400) {
+            setStatus("屏保超时需在 10~86400 秒之间");
             return;
         }
         byte lo = (byte) (timeout & 0xFF);
@@ -662,29 +825,76 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void writeCommandNoResponse(byte[] data) {
-        if ((gatt == null) || (cmdChar == null)) {
-            setStatus("Not connected");
-            return;
-        }
-        try {
-            cmdChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
-            cmdChar.setValue(data);
-            if (!gatt.writeCharacteristic(cmdChar)) {
-                appendLog("write-no-rsp returned false: " + hex(data));
-            } else {
-                appendLog("write cmd (no response): " + hex(data));
+    private void setStatus(String text) {
+        runOnUiThread(() -> {
+            if (statusView != null) {
+                statusView.setText(text);
             }
-        } catch (SecurityException e) {
-            appendLog("write-no-rsp: " + e);
-        }
+        });
     }
 
-    private void setStatus(String text) {
-        runOnUiThread(() -> statusView.setText(text));
+    private void updateDeviceSummary(String text) {
+        runOnUiThread(() -> {
+            if (deviceSummaryView != null) {
+                deviceSummaryView.setText(text);
+            }
+        });
+    }
+
+    private void updateProgressSummary(int count, int index, int mode, int familiar, int status) {
+        String modeName = (mode == 0) ? "背单词" : "刷词";
+        int shown = (count <= 0) ? 0 : Math.min(index + 1, count);
+        StringBuilder builder = new StringBuilder();
+        builder.append("词书 ").append(count).append(" 词 · 当前 ")
+                .append(shown).append("/").append(count)
+                .append(" · 熟悉 ").append(familiar)
+                .append(" · ").append(modeName);
+        if ((status & 0x01) != 0) {
+            builder.append(" · 屏保中");
+        }
+        if ((status & 0x02) == 0) {
+            builder.append(" · 屏保已关闭");
+        }
+        updateDeviceSummary(builder.toString());
+    }
+
+    private void updateDeviceSummaryFromInfo(int count, int index1, int mode,
+                                             int familiar, int flashKb) {
+        String modeName = (mode == 0) ? "背单词" : "刷词";
+        updateDeviceSummary("词书 " + count + " 词 · 当前 " + index1 + "/" + count
+                + " · 熟悉 " + familiar + " · " + modeName
+                + " · Flash " + flashKb + " KB");
+    }
+
+    private void handleProgress(byte[] value) {
+        if ((value == null) || (value.length < 20)) {
+            return;
+        }
+        int count = value[0] & 0xFF;
+        int index = value[1] & 0xFF;
+        int mode = value[2] & 0xFF;
+        int familiar = 0;
+        for (int i = 3; i < 19; i++) {
+            familiar += Integer.bitCount(value[i] & 0xFF);
+        }
+        int status = value[19] & 0xFF;
+        updateProgressSummary(count, index, mode, familiar, status);
     }
 
     private void startDemoUpload() {
+        List<String[]> words = new ArrayList<>();
+        words.add(new String[]{"apple", "/ˈæpl/", "n. 苹果"});
+        words.add(new String[]{"book", "/bʊk/", "n. 书；书籍"});
+        words.add(new String[]{"computer", "/kəmˈpjuːtə/", "n. 电脑；计算机"});
+        words.add(new String[]{"water", "/ˈwɔːtə/", "n. 水"});
+        words.add(new String[]{"friend", "/frend/", "n. 朋友"});
+        words.add(new String[]{"study", "/ˈstʌdi/", "v. 学习；研究"});
+        words.add(new String[]{"happy", "/ˈhæpi/", "adj. 高兴的；快乐的"});
+        words.add(new String[]{"music", "/ˈmjuːzɪk/", "n. 音乐"});
+        startBookUpload("示例词书", words);
+    }
+
+    private void startBookUpload(String title, List<String[]> words) {
         if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
             setStatus("Not connected");
             return;
@@ -695,18 +905,23 @@ public class MainActivity extends Activity {
         }
         byte[] data;
         try {
-            data = buildDemoPackage();
+            data = buildBookPackage(title, words);
         } catch (Exception e) {
-            appendLog("build package failed: " + e);
+            String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
+            appendLog("build package failed: " + message);
+            setStatus("无法下载: " + message);
             return;
         }
+        clearTitleFetch();
         uploadPackage = data;
         uploadOffset = 0;
         uploadChunkInFlight = false;
         uploadBeginWritten = false;
         uploadBeginResponse = false;
         uploadState = UPLOAD_WAIT_BEGIN;
-        appendLog("download package: " + data.length + " bytes");
+        appendLog("download package: title=" + title + " words=" + words.size()
+                + " bytes=" + data.length);
+        setStatus("正在下载词书...");
         writeCommand(new byte[]{0x10,
                 (byte) (data.length & 0xFF), (byte) ((data.length >> 8) & 0xFF)});
     }
@@ -731,49 +946,88 @@ public class MainActivity extends Activity {
         }
         int slot = bookSlots.get(position);
         bookListLoaded = false;
+        clearTitleFetch();
         appendLog("delete book slot " + slot);
-        setStatus("Deleting book...");
+        setStatus("正在删除词书...");
         writeCommand(new byte[]{0x15, (byte) slot});
     }
 
-    private void handleUploadResponse(byte[] value) {
+    private void handleResponse(byte[] value) {
         if ((value == null) || (value.length < 2)) {
             return;
         }
         int command = value[0] & 0xFF;
         int status = value[1] & 0xFF;
 
-        if ((command == 0x93) && (value.length >= 7)) {
-            int mask = value[2] & 0xFF;
-            final List<Integer> slots = new ArrayList<>();
-            final List<String> labels = new ArrayList<>();
-            StringBuilder summary = new StringBuilder();
-            for (int i = 0; i < 4; i++) {
-                if ((mask & (1 << i)) != 0) {
-                    int words = value[3 + i] & 0xFF;
-                    slots.add(i);
-                    labels.add("词书 " + (i + 1) + " · " + words + " 词");
-                    if (summary.length() > 0) {
-                        summary.append(", ");
+        if ((command == 0x81) && (status == 0) && (value.length >= 9)) {
+            int count = value[3] & 0xFF;
+            int index1 = value[4] & 0xFF;
+            int mode = value[5] & 0xFF;
+            int familiar = value[6] & 0xFF;
+            int flashKb = ((value[7] & 0xFF) << 8) | (value[8] & 0xFF);
+            updateDeviceSummaryFromInfo(count, index1, mode, familiar, flashKb);
+            return;
+        }
+
+        if (command == 0x82) {
+            if (connectRefreshStep == 1) {
+                connectRefreshStep = 2;
+                handler.post(() -> {
+                    if (gatt != null) {
+                        writeCommand(new byte[]{0x07});
                     }
-                    summary.append("slot ").append(i).append("=").append(words).append("词");
-                }
+                });
             }
-            if (labels.isEmpty()) {
-                labels.add("暂无词书");
-            }
-            bookSlots.clear();
-            bookSlots.addAll(slots);
-            bookLabels.clear();
-            bookLabels.addAll(labels);
-            bookListLoaded = true;
+            return;
+        }
+
+        if (command == 0x83) {
+            appendLog("familiar ack status=" + status);
+            setStatus(status == 0 ? "已更新熟悉标记" : "更新熟悉标记失败");
+            return;
+        }
+
+        if (command == 0x84) {
+            appendLog("progress reset status=" + status);
+            setStatus(status == 0 ? "进度已重置" : "重置进度失败");
+            return;
+        }
+
+        if (command == 0x86) {
+            appendLog("enter screensaver status=" + status);
+            setStatus(status == 0 ? "已进入屏保" : "屏保命令失败");
+            return;
+        }
+
+        if ((command == 0x87) && (status == 0) && (value.length >= 5)) {
+            boolean enabled = (value[2] & 0xFF) != 0;
+            int timeout = (value[3] & 0xFF) | ((value[4] & 0xFF) << 8);
             runOnUiThread(() -> {
-                bookAdapter.notifyDataSetChanged();
-                bookSpinner.setSelection(0);
-                setStatus(slots.isEmpty() ? "没有已下载的词书" : "词书列表已更新");
+                screensaverEnabledView.setChecked(enabled);
+                screensaverTimeoutView.setText(String.valueOf(timeout));
             });
-            appendLog("book list mask=0x" + Integer.toHexString(mask)
-                    + (summary.length() > 0 ? " [" + summary + "]" : " empty"));
+            appendLog("screensaver: enabled=" + enabled + " timeout=" + timeout + "s");
+            if (connectRefreshStep == 2) {
+                connectRefreshStep = 0;
+                handler.post(() -> {
+                    if (gatt != null) {
+                        writeCommand(new byte[]{0x13});
+                    }
+                });
+            } else {
+                setStatus("已读取屏保配置");
+            }
+            return;
+        }
+
+        if (command == 0x88) {
+            appendLog("screensaver set status=" + status);
+            setStatus(status == 0 ? "屏保配置已保存" : "屏保配置无效");
+            return;
+        }
+
+        if ((command == 0x93) && (value.length >= 7)) {
+            handleBookList(value);
             return;
         }
 
@@ -790,6 +1044,11 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if (command == 0x96) {
+            handleTitleResponse(value);
+            return;
+        }
+
         if ((uploadState == UPLOAD_WAIT_BEGIN) && (command == 0x90)) {
             if (status == 0) {
                 uploadBeginResponse = true;
@@ -798,21 +1057,172 @@ public class MainActivity extends Activity {
                     handler.postDelayed(this::sendNextUploadChunk, 30);
                 }
             } else {
-                setStatus("下载被拒绝（无可用空间）");
+                setStatus("下载被拒绝（无可用槽位或空间不足）");
                 abortUpload("begin rejected: no space");
             }
-        } else if ((uploadState == UPLOAD_WAIT_END) && (command == 0x91)) {
+            return;
+        }
+
+        if ((uploadState == UPLOAD_WAIT_END) && (command == 0x91)) {
             uploadState = UPLOAD_IDLE;
             uploadChunkInFlight = false;
             if (status == 0) {
-                setStatus("Wordbook uploaded");
+                setStatus("词书下载完成");
                 appendLog("wordbook upload complete");
-                writeCommand(new byte[]{0x01});
                 handler.postDelayed(() -> writeCommand(new byte[]{0x13}), 700);
             } else {
-                setStatus("下载被拒绝（空间或数据错误）");
+                setStatus("下载被拒绝（合并空间或数据错误）");
                 appendLog("wordbook upload rejected");
             }
+            return;
+        }
+
+        if (command == 0x92) {
+            appendLog("upload abort ack status=" + status);
+        }
+    }
+
+    private void handleBookList(byte[] value) {
+        int mask = value[2] & 0xFF;
+        final List<Integer> slots = new ArrayList<>();
+        final List<String> labels = new ArrayList<>();
+        StringBuilder summary = new StringBuilder();
+        int totalWords = 0;
+        Arrays.fill(bookTitles, "");
+        Arrays.fill(bookCounts, 0);
+
+        for (int i = 0; i < 4; i++) {
+            if ((mask & (1 << i)) != 0) {
+                int words = value[3 + i] & 0xFF;
+                bookCounts[i] = words;
+                totalWords += words;
+                slots.add(i);
+                labels.add("词书 " + (i + 1) + " · " + words + " 词");
+                if (summary.length() > 0) {
+                    summary.append(", ");
+                }
+                summary.append("slot ").append(i).append("=").append(words).append("词");
+            }
+        }
+        if (labels.isEmpty()) {
+            labels.add("暂无词书");
+        }
+
+        final int bookCount = slots.size();
+        final int total = totalWords;
+        bookSlots.clear();
+        bookSlots.addAll(slots);
+        bookLabels.clear();
+        bookLabels.addAll(labels);
+        bookListLoaded = true;
+
+        runOnUiThread(() -> {
+            bookAdapter.notifyDataSetChanged();
+            bookSpinner.setSelection(0);
+            bookSummaryView.setText(bookCount == 0
+                    ? "暂无已下载词书"
+                    : ("共 " + bookCount + " 本词书 · 合计 " + total + " 词"));
+            setStatus(bookCount == 0 ? "没有已下载的词书" : "词书列表已更新");
+        });
+        appendLog("book list mask=0x" + Integer.toHexString(mask)
+                + (summary.length() > 0 ? " [" + summary + "]" : " empty"));
+
+        clearTitleFetch();
+        titleQueue.addAll(slots);
+        requestNextTitle();
+    }
+
+    private void requestNextTitle() {
+        if ((gatt == null) || (cmdChar == null) || (titleSlot >= 0)) {
+            return;
+        }
+        Integer slot = titleQueue.poll();
+        if (slot == null) {
+            return;
+        }
+        titleSlot = slot;
+        titleTotal = 0;
+        titleOffset = 0;
+        titleBytes = new ByteArrayOutputStream();
+        handler.post(() -> {
+            if ((gatt != null) && (titleSlot == (int) slot)) {
+                writeCommand(new byte[]{0x16, (byte) (int) slot, 0});
+            }
+        });
+    }
+
+    private void handleTitleResponse(byte[] value) {
+        if (titleSlot < 0) {
+            return;
+        }
+        if (value.length < 2) {
+            finishTitle("");
+            return;
+        }
+        int status = value[1] & 0xFF;
+        if ((status != 0) || (value.length < 4)) {
+            finishTitle("");
+            return;
+        }
+        int total = value[2] & 0xFF;
+        int offset = value[3] & 0xFF;
+        int chunkLen = value.length - 4;
+        if ((offset != titleOffset) || (titleBytes == null)) {
+            finishTitle("");
+            return;
+        }
+        titleTotal = total;
+        if (chunkLen > 0) {
+            titleBytes.write(value, 4, chunkLen);
+        }
+        titleOffset += chunkLen;
+        if ((titleOffset >= titleTotal) || (chunkLen == 0)) {
+            String title = new String(titleBytes.toByteArray(), StandardCharsets.UTF_8).trim();
+            finishTitle(title);
+        } else {
+            final int slot = titleSlot;
+            final int nextOffset = titleOffset;
+            handler.post(() -> {
+                if ((gatt != null) && (titleSlot == slot) &&
+                        (titleOffset == nextOffset)) {
+                    writeCommand(new byte[]{0x16, (byte) slot, (byte) nextOffset});
+                }
+            });
+        }
+    }
+
+    private void finishTitle(String title) {
+        int slot = titleSlot;
+        titleSlot = -1;
+        titleTotal = 0;
+        titleOffset = 0;
+        titleBytes = null;
+        if ((slot >= 0) && (slot < 4)) {
+            bookTitles[slot] = title;
+            appendLog("book title slot " + slot + ": "
+                    + (title.isEmpty() ? "(无标题)" : title));
+            runOnUiThread(this::updateBookLabels);
+        }
+        requestNextTitle();
+    }
+
+    private void updateBookLabels() {
+        List<String> labels = new ArrayList<>();
+        for (int slot : bookSlots) {
+            String title = (slot >= 0 && slot < 4) ? bookTitles[slot] : "";
+            String prefix = (title != null && !title.isEmpty())
+                    ? title : ("词书 " + (slot + 1));
+            labels.add(prefix + " · " + bookCounts[slot] + " 词");
+        }
+        if (labels.isEmpty()) {
+            labels.add("暂无词书");
+        }
+        int selection = bookSpinner.getSelectedItemPosition();
+        bookLabels.clear();
+        bookLabels.addAll(labels);
+        bookAdapter.notifyDataSetChanged();
+        if (selection >= 0) {
+            bookSpinner.setSelection(Math.min(selection, bookLabels.size() - 1));
         }
     }
 
@@ -876,20 +1286,22 @@ public class MainActivity extends Activity {
         }
     }
 
-    private byte[] buildDemoPackage() {
-        String[][] words = {
-                {"apple", "/ˈæpl/", "n. 苹果"},
-                {"book", "/bʊk/", "n. 书；书籍"},
-                {"computer", "/kəmˈpjuːtə/", "n. 电脑；计算机"},
-                {"water", "/ˈwɔːtə/", "n. 水"},
-                {"friend", "/frend/", "n. 朋友"},
-                {"study", "/ˈstʌdi/", "v. 学习；研究"},
-                {"happy", "/ˈhæpi/", "adj. 高兴的；快乐的"},
-                {"music", "/ˈmjuːzɪk/", "n. 音乐"}
-        };
+    private byte[] buildBookPackage(String title, List<String[]> words) {
+        if (words == null || words.isEmpty()) {
+            throw new IllegalArgumentException("没有词条");
+        }
+        if (words.size() > MAX_WORDS_PER_BOOK) {
+            throw new IllegalArgumentException("单本最多 " + MAX_WORDS_PER_BOOK
+                    + " 词，当前 " + words.size() + " 词，请拆分文件");
+        }
+        String bookTitle = truncateUtf8((title == null) ? "" : title.trim(), 48);
 
         TreeSet<Integer> codepoints = new TreeSet<>();
         for (String[] word : words) {
+            if ((word == null) || (word.length < 3) ||
+                    word[0].trim().isEmpty() || word[2].trim().isEmpty()) {
+                throw new IllegalArgumentException("存在缺少单词或释义的词条");
+            }
             String all = word[0] + word[1] + word[2];
             for (int i = 0; i < all.length(); ) {
                 int cp = all.codePointAt(i);
@@ -899,9 +1311,9 @@ public class MainActivity extends Activity {
                 i += Character.charCount(cp);
             }
         }
-
-        if (codepoints.size() > 256) {
-            throw new IllegalStateException("too many glyphs");
+        if (codepoints.size() > MAX_GLYPHS_PER_BOOK) {
+            throw new IllegalArgumentException("中文字形过多（" + codepoints.size()
+                    + " 个），单本最多 " + MAX_GLYPHS_PER_BOOK + " 个");
         }
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -909,15 +1321,16 @@ public class MainActivity extends Activity {
         out.write('C');
         out.write('B');
         out.write('1');
-        writeU16(out, 1);
-        writeU16(out, words.length);
+        writeU16(out, 2); /* version 2: includes title string after header */
+        writeU16(out, words.size());
         writeU16(out, codepoints.size());
         writeU16(out, 0);
+        writeUtf8(out, bookTitle);
 
         for (String[] word : words) {
-            writeUtf8(out, word[0]);
-            writeUtf8(out, word[1]);
-            writeUtf8(out, word[2]);
+            writeUtf8(out, word[0].trim());
+            writeUtf8(out, word[1].trim());
+            writeUtf8(out, word[2].trim());
         }
 
         for (int cp : codepoints) {
@@ -930,8 +1343,37 @@ public class MainActivity extends Activity {
             out.write(bitmap, 0, bitmap.length);
         }
 
-        appendLog("package: words=" + words.length + " glyphs=" + codepoints.size());
-        return out.toByteArray();
+        byte[] data = out.toByteArray();
+        if (data.length > MAX_PACKAGE_BYTES) {
+            throw new IllegalArgumentException("词书包过大（" + data.length
+                    + " 字节），单本最多 " + MAX_PACKAGE_BYTES + " 字节");
+        }
+        appendLog("package: title=" + bookTitle + " words=" + words.size()
+                + " glyphs=" + codepoints.size());
+        return data;
+    }
+
+    private static String truncateUtf8(String text, int maxBytes) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        if (text.getBytes(StandardCharsets.UTF_8).length <= maxBytes) {
+            return text;
+        }
+        int usedBytes = 0;
+        int index = 0;
+        while (index < text.length()) {
+            int cp = text.codePointAt(index);
+            int charCount = Character.charCount(cp);
+            String piece = text.substring(index, index + charCount);
+            int pieceBytes = piece.getBytes(StandardCharsets.UTF_8).length;
+            if (usedBytes + pieceBytes > maxBytes) {
+                break;
+            }
+            usedBytes += pieceBytes;
+            index += charCount;
+        }
+        return text.substring(0, index);
     }
 
     private byte[] renderGlyph(int codepoint) {
@@ -973,6 +1415,359 @@ public class MainActivity extends Activity {
         out.write((value >> 8) & 0xFF);
         out.write((value >> 16) & 0xFF);
         out.write((value >> 24) & 0xFF);
+    }
+
+    private void pickImportFile(boolean json) {
+        if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
+            setStatus("请先连接设备");
+            return;
+        }
+        if (uploadState != UPLOAD_IDLE) {
+            setStatus("正在下载词书，请稍候");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "application/json", "text/csv", "text/comma-separated-values",
+                "text/plain", "application/octet-stream"});
+        try {
+            startActivityForResult(intent, json ? REQ_PICK_JSON : REQ_PICK_CSV);
+        } catch (Exception e) {
+            appendLog("open picker failed: " + e);
+            setStatus("无法打开文件选择器");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if ((resultCode != RESULT_OK) || (data == null) || (data.getData() == null)) {
+            return;
+        }
+        if ((requestCode != REQ_PICK_JSON) && (requestCode != REQ_PICK_CSV)) {
+            return;
+        }
+        Uri uri = data.getData();
+        String fileName = getDisplayName(uri);
+        String fallbackTitle = titleFromFilename(fileName);
+        try {
+            String text = readTextFromUri(uri);
+            ImportedBook book = (requestCode == REQ_PICK_JSON)
+                    ? parseJsonBook(text, fallbackTitle)
+                    : parseCsvBook(text, fallbackTitle);
+            appendLog("import " + (requestCode == REQ_PICK_JSON ? "JSON" : "CSV")
+                    + ": title=" + book.title + " words=" + book.words.size());
+            startBookUpload(book.title, book.words);
+        } catch (Exception e) {
+            String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
+            appendLog("import failed: " + message);
+            setStatus("导入失败: " + message);
+        }
+    }
+
+    private String getDisplayName(Uri uri) {
+        String name = null;
+        try (Cursor cursor = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if ((cursor != null) && cursor.moveToFirst()) {
+                int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (index >= 0) {
+                    name = cursor.getString(index);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if ((name == null) || name.trim().isEmpty()) {
+            name = uri.getLastPathSegment();
+        }
+        return (name == null || name.trim().isEmpty()) ? "导入词书" : name.trim();
+    }
+
+    private static String titleFromFilename(String fileName) {
+        if (fileName == null) {
+            return "导入词书";
+        }
+        String name = fileName.trim();
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (slash >= 0 && slash + 1 < name.length()) {
+            name = name.substring(slash + 1);
+        }
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) {
+            name = name.substring(0, dot);
+        }
+        name = name.trim();
+        return name.isEmpty() ? "导入词书" : name;
+    }
+
+    private String readTextFromUri(Uri uri) throws Exception {
+        try (InputStream input = getContentResolver().openInputStream(uri)) {
+            if (input == null) {
+                throw new IllegalStateException("无法读取文件");
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int read;
+            while ((read = input.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static String firstJsonString(JSONObject obj, String... keys) {
+        for (String key : keys) {
+            if (obj.has(key) && !obj.isNull(key)) {
+                Object value = obj.opt(key);
+                if (value != null) {
+                    String text = String.valueOf(value).trim();
+                    if (!text.isEmpty()) {
+                        return text;
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String jsonArrayString(JSONArray array, int index) {
+        if ((index < 0) || (index >= array.length()) || array.isNull(index)) {
+            return "";
+        }
+        Object value = array.opt(index);
+        return (value == null) ? "" : String.valueOf(value).trim();
+    }
+
+    private ImportedBook parseJsonBook(String text, String fallbackTitle) throws Exception {
+        if (text != null && text.startsWith("\uFEFF")) {
+            text = text.substring(1);
+        }
+        String trimmed = (text == null) ? "" : text.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("JSON 文件为空");
+        }
+        ImportedBook book = new ImportedBook();
+        JSONArray array;
+        String title = fallbackTitle;
+        if (trimmed.startsWith("[")) {
+            array = new JSONArray(trimmed);
+        } else {
+            JSONObject root = new JSONObject(trimmed);
+            String rootTitle = firstJsonString(root, "title", "name");
+            if (!rootTitle.isEmpty()) {
+                title = rootTitle;
+            }
+            array = root.optJSONArray("words");
+            if (array == null) {
+                array = root.optJSONArray("items");
+            }
+            if (array == null) {
+                throw new IllegalArgumentException("JSON 缺少 words 数组");
+            }
+        }
+        book.title = (title == null || title.trim().isEmpty()) ? fallbackTitle : title.trim();
+        for (int i = 0; i < array.length(); i++) {
+            Object item = array.get(i);
+            String word = "";
+            String phonetic = "";
+            String meaning = "";
+            if (item instanceof JSONObject) {
+                JSONObject obj = (JSONObject) item;
+                word = firstJsonString(obj, "word", "text", "单词");
+                phonetic = firstJsonString(obj, "phonetic", "音标");
+                meaning = firstJsonString(obj, "meaning", "definition", "释义");
+            } else if (item instanceof JSONArray) {
+                JSONArray row = (JSONArray) item;
+                if (row.length() >= 2) {
+                    word = jsonArrayString(row, 0);
+                    if (row.length() >= 3) {
+                        phonetic = jsonArrayString(row, 1);
+                        meaning = jsonArrayString(row, 2);
+                    } else {
+                        meaning = jsonArrayString(row, 1);
+                    }
+                }
+            } else if (item instanceof String) {
+                word = ((String) item).trim();
+            }
+            word = word.trim();
+            phonetic = phonetic.trim();
+            meaning = meaning.trim();
+            if (word.isEmpty() && phonetic.isEmpty() && meaning.isEmpty()) {
+                continue;
+            }
+            if (word.isEmpty() || meaning.isEmpty()) {
+                throw new IllegalArgumentException("第 " + (i + 1) + " 个词条缺少 word 或 meaning");
+            }
+            book.words.add(new String[]{word, phonetic, meaning});
+        }
+        if (book.words.isEmpty()) {
+            throw new IllegalArgumentException("JSON 中没有有效词条");
+        }
+        return book;
+    }
+
+    private List<List<String>> parseCsvRecords(String text) {
+        if (text != null && text.startsWith("\uFEFF")) {
+            text = text.substring(1);
+        }
+        List<List<String>> records = new ArrayList<>();
+        List<String> record = new ArrayList<>();
+        StringBuilder field = new StringBuilder();
+        boolean inQuotes = false;
+        if (text != null) {
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (inQuotes) {
+                    if (c == '"') {
+                        if ((i + 1 < text.length()) && (text.charAt(i + 1) == '"')) {
+                            field.append('"');
+                            i++;
+                        } else {
+                            inQuotes = false;
+                        }
+                    } else {
+                        field.append(c);
+                    }
+                } else if ((c == '"') && (field.length() == 0)) {
+                    inQuotes = true;
+                } else if (c == ',') {
+                    record.add(field.toString());
+                    field.setLength(0);
+                } else if (c == '\r') {
+                    /* ignore CR, handle CRLF/LF below */
+                } else if (c == '\n') {
+                    record.add(field.toString());
+                    field.setLength(0);
+                    records.add(record);
+                    record = new ArrayList<>();
+                } else {
+                    field.append(c);
+                }
+            }
+        }
+        if (inQuotes) {
+            throw new IllegalArgumentException("CSV 引号未闭合");
+        }
+        if ((field.length() > 0) || !record.isEmpty()) {
+            record.add(field.toString());
+            records.add(record);
+        }
+        List<List<String>> cleaned = new ArrayList<>();
+        for (List<String> rec : records) {
+            boolean any = false;
+            for (String cell : rec) {
+                if (cell != null && !cell.trim().isEmpty()) {
+                    any = true;
+                    break;
+                }
+            }
+            if (any) {
+                cleaned.add(rec);
+            }
+        }
+        return cleaned;
+    }
+
+    private static String normalizeHeader(String value) {
+        if (value == null) {
+            return "";
+        }
+        String text = value.trim().toLowerCase(Locale.ROOT);
+        if (text.startsWith("\uFEFF")) {
+            text = text.substring(1).trim();
+        }
+        return text;
+    }
+
+    private static String getCell(List<String> record, int index) {
+        if ((record == null) || (index < 0) || (index >= record.size())) {
+            return "";
+        }
+        String value = record.get(index);
+        return value == null ? "" : value;
+    }
+
+    private ImportedBook parseCsvBook(String text, String fallbackTitle) {
+        List<List<String>> records = parseCsvRecords(text);
+        if (records.isEmpty()) {
+            throw new IllegalArgumentException("CSV 文件为空");
+        }
+        List<String> first = records.get(0);
+        boolean header = false;
+        for (String cell : first) {
+            String h = normalizeHeader(cell);
+            if (h.equals("word") || h.equals("english") || h.equals("单词")
+                    || h.equals("phonetic") || h.equals("ipa") || h.equals("音标")
+                    || h.equals("meaning") || h.equals("definition")
+                    || h.equals("translation") || h.equals("释义")
+                    || h.equals("中文")) {
+                header = true;
+                break;
+            }
+        }
+        int wordCol = 0;
+        int phoneticCol = -1;
+        int meaningCol = -1;
+        int startRow = 0;
+        if (header) {
+            wordCol = -1;
+            phoneticCol = -1;
+            meaningCol = -1;
+            for (int i = 0; i < first.size(); i++) {
+                String h = normalizeHeader(first.get(i));
+                if (h.equals("word") || h.equals("english") || h.equals("单词")) {
+                    wordCol = i;
+                } else if (h.equals("phonetic") || h.equals("ipa") || h.equals("音标")) {
+                    phoneticCol = i;
+                } else if (h.equals("meaning") || h.equals("definition")
+                        || h.equals("translation") || h.equals("释义")
+                        || h.equals("中文")) {
+                    meaningCol = i;
+                }
+            }
+            if ((wordCol < 0) || (meaningCol < 0)) {
+                throw new IllegalArgumentException("CSV 表头缺少 word/meaning 列");
+            }
+            startRow = 1;
+        } else {
+            if (first.size() < 2) {
+                throw new IllegalArgumentException("CSV 至少需要 word,meaning 两列");
+            }
+            if (first.size() == 2) {
+                wordCol = 0;
+                phoneticCol = -1;
+                meaningCol = 1;
+            } else {
+                wordCol = 0;
+                phoneticCol = 1;
+                meaningCol = 2;
+            }
+        }
+
+        ImportedBook book = new ImportedBook();
+        String title = (fallbackTitle == null || fallbackTitle.trim().isEmpty())
+                ? "导入词书" : fallbackTitle.trim();
+        book.title = title;
+        for (int r = startRow; r < records.size(); r++) {
+            List<String> rec = records.get(r);
+            String word = getCell(rec, wordCol).trim();
+            String phonetic = getCell(rec, phoneticCol).trim();
+            String meaning = getCell(rec, meaningCol).trim();
+            if (word.isEmpty() && phonetic.isEmpty() && meaning.isEmpty()) {
+                continue;
+            }
+            if (word.isEmpty() || meaning.isEmpty()) {
+                throw new IllegalArgumentException("CSV 第 " + (r + 1) + " 行缺少单词或释义");
+            }
+            book.words.add(new String[]{word, phonetic, meaning});
+        }
+        if (book.words.isEmpty()) {
+            throw new IllegalArgumentException("CSV 中没有有效词条");
+        }
+        return book;
     }
 
     private void copyLog() {
