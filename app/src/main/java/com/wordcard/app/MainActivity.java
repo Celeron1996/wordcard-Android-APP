@@ -33,11 +33,13 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -65,6 +67,7 @@ public class MainActivity extends Activity {
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     private static final int REQ_PERMISSIONS = 100;
+    private static final String APP_VERSION = "0.7";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ArrayDeque<BluetoothGattCharacteristic> descriptorQueue = new ArrayDeque<>();
@@ -84,7 +87,11 @@ public class MainActivity extends Activity {
     private TextView logView;
     private ScrollView logScrollView;
     private EditText indexView;
-    private EditText slotView;
+    private Spinner bookSpinner;
+    private ArrayAdapter<String> bookAdapter;
+    private final List<Integer> bookSlots = new ArrayList<>();
+    private final List<String> bookLabels = new ArrayList<>();
+    private boolean bookListLoaded;
     private CheckBox screensaverEnabledView;
     private EditText screensaverTimeoutView;
     private final SimpleDateFormat logTimeFormat =
@@ -101,6 +108,8 @@ public class MainActivity extends Activity {
     private boolean uploadChunkInFlight;
     private boolean uploadBeginWritten;
     private boolean uploadBeginResponse;
+    private int currentMtu = 23;
+    private boolean servicesRequested;
 
     private final ScanCallback scanCallback = new ScanCallback() {
         @Override
@@ -131,9 +140,14 @@ public class MainActivity extends Activity {
     private final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
         @Override
         public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
+            if (g != gatt) {
+                return;
+            }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 setStatus("Connected, discovering services...");
                 appendLog("GATT connected, status=" + status);
+                currentMtu = 23;
+                servicesRequested = true;
                 try {
                     g.discoverServices();
                 } catch (SecurityException e) {
@@ -147,7 +161,20 @@ public class MainActivity extends Activity {
         }
 
         @Override
+        public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
+            if (g != gatt) {
+                return;
+            }
+            currentMtu = (status == BluetoothGatt.GATT_SUCCESS) ? mtu : 23;
+            appendLog("MTU=" + mtu + " status=" + status);
+        }
+
+        @Override
         public void onServicesDiscovered(BluetoothGatt g, int status) {
+            if (g != gatt) {
+                return;
+            }
+            servicesRequested = true;
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 setStatus("Service discovery failed: " + status);
                 return;
@@ -169,6 +196,8 @@ public class MainActivity extends Activity {
                 setStatus("Missing characteristic");
                 return;
             }
+            appendLog("data props=0x" + Integer.toHexString(dataChar.getProperties())
+                    + " cmd props=0x" + Integer.toHexString(cmdChar.getProperties()));
             try {
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
             } catch (SecurityException e) {
@@ -183,6 +212,9 @@ public class MainActivity extends Activity {
 
         @Override
         public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor descriptor, int status) {
+            if (g != gatt) {
+                return;
+            }
             appendLog("descriptor write status=" + status);
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 writeNextDescriptor();
@@ -191,6 +223,9 @@ public class MainActivity extends Activity {
 
         @Override
         public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic ch, byte[] value) {
+            if (g != gatt) {
+                return;
+            }
             appendLog("notify " + shortUuid(ch.getUuid()) + ": " + hex(value));
             if (RSP_UUID.equals(ch.getUuid())) {
                 handleUploadResponse(value);
@@ -216,6 +251,9 @@ public class MainActivity extends Activity {
 
         @Override
         public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic ch, int status) {
+            if (g != gatt) {
+                return;
+            }
             appendLog("write " + shortUuid(ch.getUuid()) + " status=" + status);
             if (DATA_UUID.equals(ch.getUuid())) {
                 handleDataWrite(status);
@@ -238,6 +276,14 @@ public class MainActivity extends Activity {
         if (ch == null) {
             setStatus("Ready: notifications enabled");
             appendLog("READY");
+            if (gatt != null) {
+                try {
+                    boolean requested = gatt.requestMtu(247);
+                    appendLog("requestMtu(247)=" + requested);
+                } catch (SecurityException e) {
+                    appendLog("requestMtu: " + e);
+                }
+            }
             return;
         }
         if (gatt == null) {
@@ -270,6 +316,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         buildUi();
+        appendLog("app version " + APP_VERSION);
 
         BluetoothManager manager = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         adapter = manager != null ? manager.getAdapter() : null;
@@ -370,24 +417,25 @@ public class MainActivity extends Activity {
 
         addButton(root, "RESET_PROGRESS", v -> writeCommand(new byte[]{0x04}));
 
+        addButton(root, "下载示例词书", v -> startDemoUpload());
+        addButton(root, "获取词书列表", v -> writeCommand(new byte[]{0x13}));
+
         LinearLayout bookRow = new LinearLayout(this);
         bookRow.setOrientation(LinearLayout.HORIZONTAL);
         bookRow.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(bookRow);
 
-        slotView = new EditText(this);
-        slotView.setHint("slot 0-3");
-        slotView.setText("0");
-        slotView.setInputType(InputType.TYPE_CLASS_NUMBER);
-        LinearLayout.LayoutParams slotParams = new LinearLayout.LayoutParams(0,
+        bookSpinner = new Spinner(this);
+        bookAdapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, bookLabels);
+        bookAdapter.setDropDownViewResource(
+                android.R.layout.simple_spinner_dropdown_item);
+        bookSpinner.setAdapter(bookAdapter);
+        LinearLayout.LayoutParams bookParams = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        bookRow.addView(slotView, slotParams);
+        bookRow.addView(bookSpinner, bookParams);
 
-        addWeightedButton(bookRow, "LIST_BOOKS", v -> writeCommand(new byte[]{0x13}));
-        addWeightedButton(bookRow, "SELECT_BOOK", v -> writeBookSlotCommand(0x14));
-        addWeightedButton(bookRow, "DELETE_BOOK", v -> writeBookSlotCommand(0x15));
-
-        addButton(root, "Upload demo wordbook to slot", v -> startDemoUpload());
+        addWeightedButton(bookRow, "删除所选词书", v -> deleteSelectedBook());
 
         LinearLayout logSection = new LinearLayout(this);
         logSection.setOrientation(LinearLayout.VERTICAL);
@@ -550,6 +598,9 @@ public class MainActivity extends Activity {
         uploadChunkInFlight = false;
         uploadBeginWritten = false;
         uploadBeginResponse = false;
+        currentMtu = 23;
+        servicesRequested = false;
+        bookListLoaded = false;
     }
 
     private void readCharacteristic(BluetoothGattCharacteristic ch) {
@@ -642,10 +693,6 @@ public class MainActivity extends Activity {
             setStatus("Upload already in progress");
             return;
         }
-        int slot = getSlot();
-        if (slot < 0) {
-            return;
-        }
         byte[] data;
         try {
             data = buildDemoPackage();
@@ -659,28 +706,34 @@ public class MainActivity extends Activity {
         uploadBeginWritten = false;
         uploadBeginResponse = false;
         uploadState = UPLOAD_WAIT_BEGIN;
-        appendLog("upload package: " + data.length + " bytes to slot " + slot);
-        writeCommand(new byte[]{0x10, (byte) slot,
+        appendLog("download package: " + data.length + " bytes");
+        writeCommand(new byte[]{0x10,
                 (byte) (data.length & 0xFF), (byte) ((data.length >> 8) & 0xFF)});
     }
 
-    private int getSlot() {
-        try {
-            int slot = Integer.parseInt(slotView.getText().toString().trim());
-            if ((slot >= 0) && (slot < 4)) {
-                return slot;
-            }
-        } catch (Exception ignored) {
+    private void deleteSelectedBook() {
+        if ((gatt == null) || (cmdChar == null)) {
+            setStatus("Not connected");
+            return;
         }
-        setStatus("Enter book slot 0-3");
-        return -1;
-    }
-
-    private void writeBookSlotCommand(int command) {
-        int slot = getSlot();
-        if (slot >= 0) {
-            writeCommand(new byte[]{(byte) command, (byte) slot});
+        if (!bookListLoaded) {
+            setStatus("请先获取词书列表");
+            return;
         }
+        if (bookSlots.isEmpty()) {
+            setStatus("没有可删除的词书");
+            return;
+        }
+        int position = bookSpinner.getSelectedItemPosition();
+        if ((position < 0) || (position >= bookSlots.size())) {
+            setStatus("请选择要删除的词书");
+            return;
+        }
+        int slot = bookSlots.get(position);
+        bookListLoaded = false;
+        appendLog("delete book slot " + slot);
+        setStatus("Deleting book...");
+        writeCommand(new byte[]{0x15, (byte) slot});
     }
 
     private void handleUploadResponse(byte[] value) {
@@ -690,9 +743,50 @@ public class MainActivity extends Activity {
         int command = value[0] & 0xFF;
         int status = value[1] & 0xFF;
 
-        if ((command == 0x93) && (value.length >= 4)) {
-            appendLog("book slots mask=0x" + Integer.toHexString(value[2] & 0xFF)
-                    + " active=" + (value[3] == (byte) 0xFF ? "demo" : (value[3] & 0xFF)));
+        if ((command == 0x93) && (value.length >= 7)) {
+            int mask = value[2] & 0xFF;
+            final List<Integer> slots = new ArrayList<>();
+            final List<String> labels = new ArrayList<>();
+            StringBuilder summary = new StringBuilder();
+            for (int i = 0; i < 4; i++) {
+                if ((mask & (1 << i)) != 0) {
+                    int words = value[3 + i] & 0xFF;
+                    slots.add(i);
+                    labels.add("词书 " + (i + 1) + " · " + words + " 词");
+                    if (summary.length() > 0) {
+                        summary.append(", ");
+                    }
+                    summary.append("slot ").append(i).append("=").append(words).append("词");
+                }
+            }
+            if (labels.isEmpty()) {
+                labels.add("暂无词书");
+            }
+            bookSlots.clear();
+            bookSlots.addAll(slots);
+            bookLabels.clear();
+            bookLabels.addAll(labels);
+            bookListLoaded = true;
+            runOnUiThread(() -> {
+                bookAdapter.notifyDataSetChanged();
+                bookSpinner.setSelection(0);
+                setStatus(slots.isEmpty() ? "没有已下载的词书" : "词书列表已更新");
+            });
+            appendLog("book list mask=0x" + Integer.toHexString(mask)
+                    + (summary.length() > 0 ? " [" + summary + "]" : " empty"));
+            return;
+        }
+
+        if (command == 0x95) {
+            if (status == 0) {
+                appendLog("book delete complete");
+                setStatus("词书已删除");
+                handler.postDelayed(() -> writeCommand(new byte[]{0x13}), 700);
+            } else {
+                appendLog("book delete rejected");
+                setStatus("删除失败");
+                bookListLoaded = true;
+            }
             return;
         }
 
@@ -704,7 +798,8 @@ public class MainActivity extends Activity {
                     handler.postDelayed(this::sendNextUploadChunk, 30);
                 }
             } else {
-                abortUpload("begin rejected");
+                setStatus("下载被拒绝（无可用空间）");
+                abortUpload("begin rejected: no space");
             }
         } else if ((uploadState == UPLOAD_WAIT_END) && (command == 0x91)) {
             uploadState = UPLOAD_IDLE;
@@ -713,7 +808,9 @@ public class MainActivity extends Activity {
                 setStatus("Wordbook uploaded");
                 appendLog("wordbook upload complete");
                 writeCommand(new byte[]{0x01});
+                handler.postDelayed(() -> writeCommand(new byte[]{0x13}), 700);
             } else {
+                setStatus("下载被拒绝（空间或数据错误）");
                 appendLog("wordbook upload rejected");
             }
         }
@@ -725,37 +822,44 @@ public class MainActivity extends Activity {
         }
         if (uploadOffset >= uploadPackage.length) {
             uploadState = UPLOAD_WAIT_END;
-            handler.postDelayed(() -> writeCommandNoResponse(new byte[]{0x11}), 120);
+            handler.postDelayed(() -> writeCommand(new byte[]{0x11}), 50);
             return;
         }
 
-        int length = Math.min(20, uploadPackage.length - uploadOffset);
+        int length = Math.min(Math.min(currentMtu - 3, 240),
+                uploadPackage.length - uploadOffset);
         byte[] chunk = Arrays.copyOfRange(uploadPackage, uploadOffset,
                 uploadOffset + length);
         uploadChunkLength = length;
-        uploadOffset += length;
-        dataChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+        uploadChunkInFlight = true;
+        dataChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
         dataChar.setValue(chunk);
         try {
             if (!gatt.writeCharacteristic(dataChar)) {
+                uploadChunkInFlight = false;
                 abortUpload("data write returned false");
-                return;
             }
         } catch (SecurityException e) {
+            uploadChunkInFlight = false;
             abortUpload("data write exception");
-            return;
         }
-        if ((uploadOffset % 200) == 0) {
-            appendLog("uploaded " + uploadOffset + "/" + uploadPackage.length);
-        }
-        if (uploadOffset >= uploadPackage.length) {
-            appendLog("uploaded " + uploadOffset + "/" + uploadPackage.length);
-        }
-        handler.postDelayed(this::sendNextUploadChunk, 40);
     }
 
     private void handleDataWrite(int status) {
-        /* Data chunks use write-without-response; no per-chunk callback is required. */
+        if ((uploadState != UPLOAD_SENDING) || !uploadChunkInFlight) {
+            return;
+        }
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            uploadChunkInFlight = false;
+            abortUpload("data write status=" + status);
+            return;
+        }
+        uploadOffset += uploadChunkLength;
+        uploadChunkInFlight = false;
+        if (((uploadOffset % 200) == 0) || (uploadOffset >= uploadPackage.length)) {
+            appendLog("uploaded " + uploadOffset + "/" + uploadPackage.length);
+        }
+        handler.postDelayed(this::sendNextUploadChunk, 40);
     }
 
     private void abortUpload(String reason) {
