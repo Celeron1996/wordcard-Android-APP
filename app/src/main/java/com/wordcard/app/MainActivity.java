@@ -22,6 +22,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -41,6 +42,7 @@ import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
@@ -77,11 +79,17 @@ public class MainActivity extends Activity {
     private static final int REQ_PERMISSIONS = 100;
     private static final int REQ_PICK_JSON = 201;
     private static final int REQ_PICK_CSV = 202;
-    private static final String APP_VERSION = "0.8";
+    private static final int REQ_PICK_SCREEN_IMAGE = 203;
+    private static final int REQ_DRAW_SCREEN_IMAGE = 204;
+    private static final String APP_VERSION = "1.0";
 
     private static final int MAX_WORDS_PER_BOOK = 32;
     private static final int MAX_GLYPHS_PER_BOOK = 256;
     private static final int MAX_PACKAGE_BYTES = 16384;
+
+    private static final int MEDIA_WIDTH = 152;
+    private static final int MEDIA_HEIGHT = 152;
+    private static final int MEDIA_PAGE_BYTES = (MEDIA_WIDTH * MEDIA_HEIGHT) / 8;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ArrayDeque<BluetoothGattCharacteristic> descriptorQueue = new ArrayDeque<>();
@@ -138,6 +146,24 @@ public class MainActivity extends Activity {
     private ByteArrayOutputStream titleBytes;
     private boolean autoRefreshStarted;
     private int connectRefreshStep;
+
+    private ImageView screenPreviewView;
+    private CheckBox screenDitherView;
+    private Bitmap pendingScreenSource;
+    private byte[] pendingScreenBytes;
+
+    private static final int MEDIA_IDLE = 0;
+    private static final int MEDIA_WAIT_BEGIN = 1;
+    private static final int MEDIA_SENDING = 2;
+    private static final int MEDIA_WAIT_END = 3;
+
+    private int mediaState = MEDIA_IDLE;
+    private byte[] mediaPayload;
+    private int mediaOffset;
+    private int mediaChunkLength;
+    private boolean mediaChunkInFlight;
+    private boolean mediaBeginWritten;
+    private boolean mediaBeginResponse;
 
     private static class ImportedBook {
         String title;
@@ -292,16 +318,33 @@ public class MainActivity extends Activity {
             }
             appendLog("write " + shortUuid(ch.getUuid()) + " status=" + status);
             if (DATA_UUID.equals(ch.getUuid())) {
-                handleDataWrite(status);
-            } else if (CMD_UUID.equals(ch.getUuid()) && (uploadState == UPLOAD_WAIT_BEGIN)) {
-                if (status == BluetoothGatt.GATT_SUCCESS) {
-                    uploadBeginWritten = true;
-                    if (uploadBeginResponse) {
-                        uploadState = UPLOAD_SENDING;
-                        handler.postDelayed(MainActivity.this::sendNextUploadChunk, 30);
-                    }
+                if ((mediaState == MEDIA_SENDING) && mediaChunkInFlight) {
+                    handleMediaDataWrite(status);
                 } else {
-                    abortUpload("begin write status=" + status);
+                    handleDataWrite(status);
+                }
+            } else if (CMD_UUID.equals(ch.getUuid())) {
+                if (uploadState == UPLOAD_WAIT_BEGIN) {
+                    if (status == BluetoothGatt.GATT_SUCCESS) {
+                        uploadBeginWritten = true;
+                        if (uploadBeginResponse) {
+                            uploadState = UPLOAD_SENDING;
+                            handler.postDelayed(MainActivity.this::sendNextUploadChunk, 30);
+                        }
+                    } else {
+                        abortUpload("begin write status=" + status);
+                    }
+                }
+                if (mediaState == MEDIA_WAIT_BEGIN) {
+                    if (status == BluetoothGatt.GATT_SUCCESS) {
+                        mediaBeginWritten = true;
+                        if (mediaBeginResponse) {
+                            mediaState = MEDIA_SENDING;
+                            handler.postDelayed(MainActivity.this::sendNextMediaChunk, 30);
+                        }
+                    } else {
+                        failMedia("begin write status=" + status);
+                    }
                 }
             }
         }
@@ -491,6 +534,31 @@ public class MainActivity extends Activity {
         LinearLayout saverButtons = addRow(root);
         addWeightedButton(saverButtons, "设置屏保", v -> writeScreensaverConfig());
         addWeightedButton(saverButtons, "读取屏保配置", v -> writeCommand(new byte[]{0x07}));
+
+        addHint(root, "自定义屏保图片（152×152 单色，进入屏保时全刷显示）\n"
+                + "可选择相册图片，或打开涂鸦画板自由绘制/添加文字后生成。");
+        screenPreviewView = new ImageView(this);
+        screenPreviewView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        screenPreviewView.setBackgroundColor(Color.rgb(235, 235, 235));
+        LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(dp(140), dp(140));
+        previewParams.gravity = Gravity.CENTER_HORIZONTAL;
+        previewParams.topMargin = dp(6);
+        previewParams.bottomMargin = dp(4);
+        root.addView(screenPreviewView, previewParams);
+
+        screenDitherView = new CheckBox(this);
+        screenDitherView.setText("抖动处理（照片推荐）");
+        screenDitherView.setChecked(true);
+        screenDitherView.setOnCheckedChangeListener((buttonView, isChecked) -> updateScreenPreview());
+        root.addView(screenDitherView);
+
+        LinearLayout screenButtons1 = addRow(root);
+        addWeightedButton(screenButtons1, "选择图片", v -> pickScreenImage());
+        addWeightedButton(screenButtons1, "涂鸦画板", v -> openDrawActivity());
+
+        LinearLayout screenButtons2 = addRow(root);
+        addWeightedButton(screenButtons2, "上传屏保", v -> uploadScreenImage());
+        addWeightedButton(screenButtons2, "恢复默认", v -> deleteScreenImage());
 
         advancedToggle = new Button(this);
         advancedToggle.setText("显示高级/调试控制");
@@ -728,6 +796,13 @@ public class MainActivity extends Activity {
         uploadBeginResponse = false;
         currentMtu = 23;
         servicesRequested = false;
+        mediaState = MEDIA_IDLE;
+        mediaPayload = null;
+        mediaOffset = 0;
+        mediaChunkLength = 0;
+        mediaChunkInFlight = false;
+        mediaBeginWritten = false;
+        mediaBeginResponse = false;
         bookListLoaded = false;
         autoRefreshStarted = false;
         connectRefreshStep = 0;
@@ -841,14 +916,17 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static String modeName(int mode) {
+        return (mode == 0) ? "背单词" : "刷词";
+    }
+
     private void updateProgressSummary(int count, int index, int mode, int familiar, int status) {
-        String modeName = (mode == 0) ? "背单词" : "刷词";
         int shown = (count <= 0) ? 0 : Math.min(index + 1, count);
         StringBuilder builder = new StringBuilder();
         builder.append("词书 ").append(count).append(" 词 · 当前 ")
                 .append(shown).append("/").append(count)
                 .append(" · 熟悉 ").append(familiar)
-                .append(" · ").append(modeName);
+                .append(" · ").append(modeName(mode));
         if ((status & 0x01) != 0) {
             builder.append(" · 屏保中");
         }
@@ -860,9 +938,8 @@ public class MainActivity extends Activity {
 
     private void updateDeviceSummaryFromInfo(int count, int index1, int mode,
                                              int familiar, int flashKb) {
-        String modeName = (mode == 0) ? "背单词" : "刷词";
         updateDeviceSummary("词书 " + count + " 词 · 当前 " + index1 + "/" + count
-                + " · 熟悉 " + familiar + " · " + modeName
+                + " · 熟悉 " + familiar + " · " + modeName(mode)
                 + " · Flash " + flashKb + " KB");
     }
 
@@ -879,6 +956,287 @@ public class MainActivity extends Activity {
         }
         int status = value[19] & 0xFF;
         updateProgressSummary(count, index, mode, familiar, status);
+    }
+
+    private boolean isTransferBusy() {
+        return (uploadState != UPLOAD_IDLE) || (mediaState != MEDIA_IDLE);
+    }
+
+    private void resetMediaState() {
+        mediaState = MEDIA_IDLE;
+        mediaPayload = null;
+        mediaOffset = 0;
+        mediaChunkLength = 0;
+        mediaChunkInFlight = false;
+        mediaBeginWritten = false;
+        mediaBeginResponse = false;
+    }
+
+    private void failMedia(String reason) {
+        resetMediaState();
+        appendLog("media transfer failed: " + reason);
+        setStatus("传输失败: " + reason);
+        if ((gatt != null) && (cmdChar != null)) {
+            writeCommand(new byte[]{0x26});
+        }
+    }
+
+    private void uploadScreenImage() {
+        if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
+            setStatus("Not connected");
+            return;
+        }
+        if (isTransferBusy()) {
+            setStatus("正在传输中，请稍候");
+            return;
+        }
+        if ((pendingScreenBytes == null) ||
+                (pendingScreenBytes.length != MEDIA_PAGE_BYTES)) {
+            setStatus("请先选择图片或使用涂鸦画板生成图片");
+            return;
+        }
+        mediaState = MEDIA_WAIT_BEGIN;
+        mediaPayload = pendingScreenBytes;
+        mediaOffset = 0;
+        mediaChunkLength = 0;
+        mediaChunkInFlight = false;
+        mediaBeginWritten = false;
+        mediaBeginResponse = false;
+        appendLog("upload screensaver image: " + MEDIA_PAGE_BYTES + " bytes");
+        setStatus("正在上传屏保图片...");
+        writeCommand(new byte[]{0x20,
+                (byte) (MEDIA_PAGE_BYTES & 0xFF),
+                (byte) ((MEDIA_PAGE_BYTES >> 8) & 0xFF)});
+    }
+
+    private void deleteScreenImage() {
+        if ((gatt == null) || (cmdChar == null)) {
+            setStatus("Not connected");
+            return;
+        }
+        if (isTransferBusy()) {
+            setStatus("正在传输中，请稍候");
+            return;
+        }
+        appendLog("delete custom screensaver image");
+        setStatus("正在恢复默认屏保...");
+        writeCommand(new byte[]{0x22});
+    }
+
+    private void sendNextMediaChunk() {
+        if (mediaState != MEDIA_SENDING) {
+            return;
+        }
+        if ((mediaPayload == null) || (mediaOffset >= mediaPayload.length)) {
+            mediaState = MEDIA_WAIT_END;
+            handler.postDelayed(() -> {
+                if ((gatt != null) && (mediaState == MEDIA_WAIT_END)) {
+                    writeCommand(new byte[]{0x21});
+                }
+            }, 50);
+            return;
+        }
+        int length = Math.min(Math.min(currentMtu - 3, 240),
+                mediaPayload.length - mediaOffset);
+        byte[] chunk = Arrays.copyOfRange(mediaPayload, mediaOffset,
+                mediaOffset + length);
+        mediaChunkLength = length;
+        mediaChunkInFlight = true;
+        dataChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        dataChar.setValue(chunk);
+        try {
+            if (!gatt.writeCharacteristic(dataChar)) {
+                mediaChunkInFlight = false;
+                failMedia("data write returned false");
+            }
+        } catch (SecurityException e) {
+            mediaChunkInFlight = false;
+            failMedia("data write exception");
+        }
+    }
+
+    private void handleMediaDataWrite(int status) {
+        if ((mediaState != MEDIA_SENDING) || !mediaChunkInFlight) {
+            return;
+        }
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            mediaChunkInFlight = false;
+            failMedia("data write status=" + status);
+            return;
+        }
+        mediaOffset += mediaChunkLength;
+        mediaChunkInFlight = false;
+        if (((mediaOffset % 200) == 0) ||
+                (mediaOffset >= mediaPayload.length)) {
+            appendLog("uploaded " + mediaOffset + "/" + mediaPayload.length);
+        }
+        handler.postDelayed(this::sendNextMediaChunk, 40);
+    }
+
+    private void pickScreenImage() {
+        if (isTransferBusy()) {
+            setStatus("正在传输中，请稍候");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("image/*");
+        try {
+            startActivityForResult(intent, REQ_PICK_SCREEN_IMAGE);
+        } catch (Exception e) {
+            appendLog("open image picker failed: " + e);
+            setStatus("无法打开图片选择器");
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void openDrawActivity() {
+        if (isTransferBusy()) {
+            setStatus("正在传输中，请稍候");
+            return;
+        }
+        Intent intent = new Intent(this, DrawActivity.class);
+        try {
+            startActivityForResult(intent, REQ_DRAW_SCREEN_IMAGE);
+        } catch (Exception e) {
+            appendLog("open drawing board failed: " + e);
+            setStatus("无法打开涂鸦画板");
+        }
+    }
+
+    private Bitmap decodeSquareBitmap(Uri uri, int size) throws Exception {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream input = getContentResolver().openInputStream(uri)) {
+            if (input == null) {
+                throw new IllegalStateException("无法读取图片");
+            }
+            BitmapFactory.decodeStream(input, null, bounds);
+        }
+        if ((bounds.outWidth <= 0) || (bounds.outHeight <= 0)) {
+            throw new IllegalArgumentException("无法解码图片");
+        }
+        int minSide = Math.min(bounds.outWidth, bounds.outHeight);
+        int sample = 1;
+        while ((minSide / (sample * 2)) >= size) {
+            sample *= 2;
+        }
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = sample;
+        options.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        Bitmap decoded;
+        try (InputStream input = getContentResolver().openInputStream(uri)) {
+            if (input == null) {
+                throw new IllegalStateException("无法读取图片");
+            }
+            decoded = BitmapFactory.decodeStream(input, null, options);
+        }
+        if (decoded == null) {
+            throw new IllegalArgumentException("无法解码图片");
+        }
+        int side = Math.min(decoded.getWidth(), decoded.getHeight());
+        int x = (decoded.getWidth() - side) / 2;
+        int y = (decoded.getHeight() - side) / 2;
+        Bitmap cropped = Bitmap.createBitmap(decoded, x, y, side, side);
+        if (cropped != decoded) {
+            decoded.recycle();
+        }
+        Bitmap scaled = Bitmap.createScaledBitmap(cropped, size, size, true);
+        if (scaled != cropped) {
+            cropped.recycle();
+        }
+        return scaled;
+    }
+
+    private void updateScreenPreview() {
+        if ((pendingScreenSource == null) || (screenPreviewView == null)) {
+            return;
+        }
+        boolean dither = (screenDitherView == null) || screenDitherView.isChecked();
+        Bitmap mono = makeMonochromeBitmap(pendingScreenSource, dither);
+        pendingScreenBytes = packMonochrome(mono);
+        Bitmap preview = Bitmap.createScaledBitmap(mono,
+                MEDIA_WIDTH * 2, MEDIA_HEIGHT * 2, false);
+        mono.recycle();
+        runOnUiThread(() -> screenPreviewView.setImageBitmap(preview));
+    }
+
+    private Bitmap makeMonochromeBitmap(Bitmap source, boolean dither) {
+        Bitmap src = source;
+        if ((source.getWidth() != MEDIA_WIDTH) ||
+                (source.getHeight() != MEDIA_HEIGHT)) {
+            src = Bitmap.createScaledBitmap(source, MEDIA_WIDTH, MEDIA_HEIGHT, true);
+        }
+        int width = MEDIA_WIDTH;
+        int height = MEDIA_HEIGHT;
+        int[] pixels = new int[width * height];
+        src.getPixels(pixels, 0, width, 0, 0, width, height);
+        if (src != source) {
+            src.recycle();
+        }
+        double[] gray = new double[width * height];
+        for (int i = 0; i < gray.length; i++) {
+            int p = pixels[i];
+            int r = (p >> 16) & 0xFF;
+            int g = (p >> 8) & 0xFF;
+            int b = p & 0xFF;
+            gray[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+        }
+        int[] outPixels = new int[width * height];
+        if (dither) {
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    int idx = y * width + x;
+                    double old = gray[idx];
+                    boolean black = old < 128.0;
+                    double newValue = black ? 0.0 : 255.0;
+                    double error = old - newValue;
+                    outPixels[idx] = black ? Color.BLACK : Color.WHITE;
+                    if (x + 1 < width) {
+                        gray[idx + 1] += error * 7.0 / 16.0;
+                    }
+                    if (y + 1 < height) {
+                        if (x > 0) {
+                            gray[idx + width - 1] += error * 3.0 / 16.0;
+                        }
+                        gray[idx + width] += error * 5.0 / 16.0;
+                        if (x + 1 < width) {
+                            gray[idx + width + 1] += error * 1.0 / 16.0;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < outPixels.length; i++) {
+                outPixels[i] = (gray[i] < 128.0) ? Color.BLACK : Color.WHITE;
+            }
+        }
+        Bitmap output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        output.setPixels(outPixels, 0, width, 0, 0, width, height);
+        return output;
+    }
+
+    private byte[] packMonochrome(Bitmap bitmap) {
+        int width = MEDIA_WIDTH;
+        int height = MEDIA_HEIGHT;
+        int[] pixels = new int[width * height];
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
+        byte[] packed = new byte[MEDIA_PAGE_BYTES];
+        int rowBytes = width / 8;
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int p = pixels[y * width + x];
+                int r = (p >> 16) & 0xFF;
+                int g = (p >> 8) & 0xFF;
+                int b = p & 0xFF;
+                int luminance = (299 * r + 587 * g + 114 * b) / 1000;
+                if (luminance < 128) {
+                    packed[y * rowBytes + (x / 8)] |=
+                            (byte) (0x80 >> (x % 8));
+                }
+            }
+        }
+        return packed;
     }
 
     private void startDemoUpload() {
@@ -899,8 +1257,8 @@ public class MainActivity extends Activity {
             setStatus("Not connected");
             return;
         }
-        if (uploadState != UPLOAD_IDLE) {
-            setStatus("Upload already in progress");
+        if (isTransferBusy()) {
+            setStatus("正在传输中，请稍候");
             return;
         }
         byte[] data;
@@ -929,6 +1287,10 @@ public class MainActivity extends Activity {
     private void deleteSelectedBook() {
         if ((gatt == null) || (cmdChar == null)) {
             setStatus("Not connected");
+            return;
+        }
+        if (isTransferBusy()) {
+            setStatus("正在传输中，请稍候");
             return;
         }
         if (!bookListLoaded) {
@@ -1079,6 +1441,49 @@ public class MainActivity extends Activity {
 
         if (command == 0x92) {
             appendLog("upload abort ack status=" + status);
+            return;
+        }
+
+        if (command == 0xA0) {
+            if (mediaState != MEDIA_WAIT_BEGIN) {
+                return;
+            }
+            if (status == 0) {
+                mediaBeginResponse = true;
+                if (mediaBeginWritten) {
+                    mediaState = MEDIA_SENDING;
+                    handler.postDelayed(this::sendNextMediaChunk, 30);
+                }
+            } else {
+                failMedia("begin rejected status=" + status);
+            }
+            return;
+        }
+
+        if (command == 0xA1) {
+            if (mediaState != MEDIA_WAIT_END) {
+                return;
+            }
+            resetMediaState();
+            if (status == 0) {
+                appendLog("screensaver image uploaded");
+                setStatus("屏保图片已保存");
+            } else {
+                appendLog("screensaver image rejected status=" + status);
+                setStatus("上传被拒绝");
+            }
+            return;
+        }
+
+        if (command == 0xA2) {
+            appendLog("screensaver image delete status=" + status);
+            setStatus(status == 0 ? "已恢复默认屏保" : "删除屏保图片失败");
+            return;
+        }
+
+        if (command == 0xA6) {
+            appendLog("media abort ack status=" + status);
+            return;
         }
     }
 
@@ -1422,8 +1827,8 @@ public class MainActivity extends Activity {
             setStatus("请先连接设备");
             return;
         }
-        if (uploadState != UPLOAD_IDLE) {
-            setStatus("正在下载词书，请稍候");
+        if (isTransferBusy()) {
+            setStatus("正在传输中，请稍候");
             return;
         }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -1441,15 +1846,47 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if ((resultCode != RESULT_OK) || (data == null) || (data.getData() == null)) {
+        if ((resultCode != RESULT_OK) || (data == null)) {
+            return;
+        }
+        if (requestCode == REQ_DRAW_SCREEN_IMAGE) {
+            Bitmap bitmap = data.getParcelableExtra("image");
+            if (bitmap == null) {
+                setStatus("涂鸦结果为空");
+                return;
+            }
+            pendingScreenSource = bitmap;
+            if (screenDitherView != null) {
+                screenDitherView.setChecked(false);
+            }
+            updateScreenPreview();
+            appendLog("drawn image selected");
+            setStatus("已生成涂鸦屏保图片，可点击上传屏保");
+            return;
+        }
+        if (data.getData() == null) {
+            return;
+        }
+        Uri uri = data.getData();
+        if (requestCode == REQ_PICK_SCREEN_IMAGE) {
+            try {
+                pendingScreenSource = decodeSquareBitmap(uri, MEDIA_WIDTH);
+                updateScreenPreview();
+                appendLog("screensaver image selected");
+                setStatus("已选择屏保图片，点击上传屏保");
+            } catch (Exception e) {
+                String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
+                appendLog("load image failed: " + message);
+                setStatus("加载图片失败: " + message);
+            }
             return;
         }
         if ((requestCode != REQ_PICK_JSON) && (requestCode != REQ_PICK_CSV)) {
             return;
         }
-        Uri uri = data.getData();
         String fileName = getDisplayName(uri);
         String fallbackTitle = titleFromFilename(fileName);
         try {

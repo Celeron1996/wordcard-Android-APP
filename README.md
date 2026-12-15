@@ -7,7 +7,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - Build: Android Studio / Gradle 9.1.0 / AGP 9.0.1
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
 
-## 功能（v0.8）
+## 功能（v1.0）
 
 - 扫描并自动连接 `WordCard`，发现自定义服务并订阅 Response / Progress 通知
 - 连接后自动刷新设备状态、屏保配置和词书列表，实时显示词数、进度、熟悉数、模式
@@ -17,11 +17,17 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
   - 获取词书列表并按标题显示各词书（通过 `GET_BOOK_TITLE` 分片读取），删除所选词书
   - 所有已下载词书在固件端自动合并参与学习；排除词书需通过 APP 删除
 - 设备控制：刷新进度、重置进度、立即进入屏保、配置屏保开关和超时
+- 自定义屏保图片（两种生成方式）：
+  - 从相册选择常规图片，自动居中裁剪/缩放为 152×152 单色位图，支持 Floyd–Steinberg
+    抖动或阈值处理，APP 内预览后上传到设备
+  - 涂鸦画板：类似 Windows 画图，支持自由涂画、画笔粗细调节、撤销/清空、添加文字，
+    完成后生成普通图片并转换为 152×152 单色屏保图片，预览后上传到设备
+  - 支持「恢复默认」：删除设备 SPI Flash 中的自定义图片，屏保回退到固件内置默认图片
 - 高级/调试控制（默认折叠）：读取 Info / Progress 特征、标记/取消熟悉指定词
 - 日志框支持 Copy log / Clear log，每行带时间戳，日志区独立上下滚动
 - 连接期间保持屏幕常亮并请求高优先级连接
 
-模式切换已移到设备端（长按 × 3 秒），APP 不再发送模式命令。
+模式切换已移到设备端（长按 × 3 秒），APP 不再发送模式命令。备忘录功能已按需求移除。
 
 ### JSON 词书格式
 
