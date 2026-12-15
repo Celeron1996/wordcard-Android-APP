@@ -60,8 +60,10 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TreeSet;
 import java.util.UUID;
 
@@ -81,7 +83,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final String APP_VERSION = "1.0";
+    private static final String APP_VERSION = "1.1";
 
     private static final int MAX_WORDS_PER_BOOK = 32;
     private static final int MAX_GLYPHS_PER_BOOK = 256;
@@ -108,16 +110,26 @@ public class MainActivity extends Activity {
     private TextView statusView;
     private TextView deviceSummaryView;
     private TextView bookSummaryView;
+    private TextView storageSummaryView;
     private TextView logView;
     private ScrollView logScrollView;
     private EditText indexView;
     private Spinner bookSpinner;
     private ArrayAdapter<String> bookAdapter;
-    private final List<Integer> bookSlots = new ArrayList<>();
+    private final List<Integer> bookIds = new ArrayList<>();
     private final List<String> bookLabels = new ArrayList<>();
-    private final int[] bookCounts = new int[4];
-    private final String[] bookTitles = new String[]{"", "", "", ""};
+    private final Map<Integer, Integer> bookCounts = new HashMap<>();
+    private final Map<Integer, String> bookTitles = new HashMap<>();
     private volatile boolean bookListLoaded;
+    private volatile boolean listFetchActive;
+    private final List<Integer> pageBookIds = new ArrayList<>();
+    private final Map<Integer, Integer> pageBookCounts = new HashMap<>();
+    private long storageTotal;
+    private long storageUsed;
+    private long storageFree;
+    private boolean storageKnown;
+    private boolean storageThenList;
+    private PendingUpload pendingUpload;
     private CheckBox screensaverEnabledView;
     private EditText screensaverTimeoutView;
     private Button advancedToggle;
@@ -168,6 +180,12 @@ public class MainActivity extends Activity {
     private static class ImportedBook {
         String title;
         final List<String[]> words = new ArrayList<>();
+    }
+
+    private static class PendingUpload {
+        String title;
+        int wordCount;
+        byte[] data;
     }
 
     private final ScanCallback scanCallback = new ScanCallback() {
@@ -483,6 +501,13 @@ public class MainActivity extends Activity {
         bookSummaryView.setPadding(0, dp(4), 0, dp(4));
         root.addView(bookSummaryView);
 
+        storageSummaryView = new TextView(this);
+        storageSummaryView.setText("存储空间：未知");
+        storageSummaryView.setTextSize(13);
+        storageSummaryView.setTextColor(Color.rgb(70, 70, 70));
+        storageSummaryView.setPadding(0, dp(2), 0, dp(4));
+        root.addView(storageSummaryView);
+
         addHint(root, "所有已下载词书会自动合并参与学习；如需排除某本词书请删除它。"
                 + "单本上限 32 词 / 256 字形 / 16 KB。");
 
@@ -492,7 +517,7 @@ public class MainActivity extends Activity {
 
         LinearLayout bookActionRow2 = addRow(root);
         addWeightedButton(bookActionRow2, "导入 CSV", v -> pickImportFile(false));
-        addWeightedButton(bookActionRow2, "刷新词书列表", v -> writeCommand(new byte[]{0x13}));
+        addWeightedButton(bookActionRow2, "刷新词书列表", v -> requestBookList(0));
 
         LinearLayout bookRow = addRow(root);
         bookRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -804,12 +829,18 @@ public class MainActivity extends Activity {
         mediaBeginWritten = false;
         mediaBeginResponse = false;
         bookListLoaded = false;
+        listFetchActive = false;
+        pageBookIds.clear();
+        pageBookCounts.clear();
+        pendingUpload = null;
+        storageThenList = false;
+        storageKnown = false;
         autoRefreshStarted = false;
         connectRefreshStep = 0;
         clearTitleFetch();
-        Arrays.fill(bookTitles, "");
-        Arrays.fill(bookCounts, 0);
-        bookSlots.clear();
+        bookTitles.clear();
+        bookCounts.clear();
+        bookIds.clear();
         bookLabels.clear();
         if (bookAdapter != null) {
             runOnUiThread(() -> {
@@ -817,6 +848,9 @@ public class MainActivity extends Activity {
                 bookAdapter.notifyDataSetChanged();
                 if (bookSummaryView != null) {
                     bookSummaryView.setText("连接后自动获取词书列表");
+                }
+                if (storageSummaryView != null) {
+                    storageSummaryView.setText("存储空间：未知");
                 }
                 if (deviceSummaryView != null) {
                     deviceSummaryView.setText("尚未连接");
@@ -959,7 +993,8 @@ public class MainActivity extends Activity {
     }
 
     private boolean isTransferBusy() {
-        return (uploadState != UPLOAD_IDLE) || (mediaState != MEDIA_IDLE);
+        return (uploadState != UPLOAD_IDLE) || (mediaState != MEDIA_IDLE) ||
+                (pendingUpload != null);
     }
 
     private void resetMediaState() {
@@ -1270,18 +1305,119 @@ public class MainActivity extends Activity {
             setStatus("无法下载: " + message);
             return;
         }
+        pendingUpload = new PendingUpload();
+        pendingUpload.title = title;
+        pendingUpload.wordCount = words.size();
+        pendingUpload.data = data;
+        appendLog("checking storage: package=" + data.length + " bytes");
+        setStatus("正在检查存储空间...");
+        requestStorageInfo(false);
+    }
+
+    private void beginUploadFromPending(PendingUpload pending) {
         clearTitleFetch();
-        uploadPackage = data;
+        uploadPackage = pending.data;
         uploadOffset = 0;
         uploadChunkInFlight = false;
         uploadBeginWritten = false;
         uploadBeginResponse = false;
         uploadState = UPLOAD_WAIT_BEGIN;
-        appendLog("download package: title=" + title + " words=" + words.size()
-                + " bytes=" + data.length);
+        appendLog("download package: title=" + pending.title + " words="
+                + pending.wordCount + " bytes=" + pending.data.length);
         setStatus("正在下载词书...");
         writeCommand(new byte[]{0x10,
-                (byte) (data.length & 0xFF), (byte) ((data.length >> 8) & 0xFF)});
+                (byte) (pending.data.length & 0xFF),
+                (byte) ((pending.data.length >> 8) & 0xFF)});
+    }
+
+    private static long readU32(byte[] value, int offset) {
+        return ((long) (value[offset] & 0xFF))
+                | ((long) (value[offset + 1] & 0xFF) << 8)
+                | ((long) (value[offset + 2] & 0xFF) << 16)
+                | ((long) (value[offset + 3] & 0xFF) << 24);
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes >= 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+        }
+        if (bytes >= 1024L) {
+            return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        }
+        return bytes + " B";
+    }
+
+    private void requestStorageInfo(boolean thenList) {
+        if ((gatt == null) || (cmdChar == null)) {
+            return;
+        }
+        storageThenList = thenList;
+        writeCommand(new byte[]{0x17});
+    }
+
+    private void handleStorageInfo(int status, byte[] value) {
+        if ((status != 0) || (value.length < 14)) {
+            appendLog("storage info failed status=" + status);
+            if (pendingUpload != null) {
+                pendingUpload = null;
+                setStatus("获取存储容量失败");
+                return;
+            }
+            if (storageThenList) {
+                storageThenList = false;
+                requestBookList(0);
+            }
+            return;
+        }
+        storageTotal = readU32(value, 2);
+        storageUsed = readU32(value, 6);
+        storageFree = readU32(value, 10);
+        storageKnown = true;
+        final String summary = "存储空间：可用 " + formatBytes(storageFree)
+                + " / 总计 " + formatBytes(storageTotal)
+                + "（已用 " + formatBytes(storageUsed) + "）";
+        runOnUiThread(() -> {
+            if (storageSummaryView != null) {
+                storageSummaryView.setText(summary);
+            }
+        });
+        appendLog("storage: total=" + storageTotal + " used=" + storageUsed
+                + " free=" + storageFree);
+        if (pendingUpload != null) {
+            PendingUpload pending = pendingUpload;
+            pendingUpload = null;
+            if (pending.data.length <= storageFree) {
+                beginUploadFromPending(pending);
+            } else {
+                appendLog("storage insufficient: need=" + pending.data.length
+                        + " free=" + storageFree);
+                setStatus("存储空间不足：需要 " + pending.data.length
+                        + " 字节，可用 " + storageFree + " 字节");
+            }
+            return;
+        }
+        if (storageThenList) {
+            storageThenList = false;
+            handler.post(() -> {
+                if (gatt != null) {
+                    requestBookList(0);
+                }
+            });
+        }
+    }
+
+    private void requestBookList(int offset) {
+        if ((gatt == null) || (cmdChar == null)) {
+            return;
+        }
+        if (offset == 0) {
+            listFetchActive = true;
+            pageBookIds.clear();
+            pageBookCounts.clear();
+            clearTitleFetch();
+        }
+        writeCommand(new byte[]{0x13,
+                (byte) (offset & 0xFF), (byte) ((offset >> 8) & 0xFF)});
     }
 
     private void deleteSelectedBook() {
@@ -1297,21 +1433,22 @@ public class MainActivity extends Activity {
             setStatus("请先获取词书列表");
             return;
         }
-        if (bookSlots.isEmpty()) {
+        if (bookIds.isEmpty()) {
             setStatus("没有可删除的词书");
             return;
         }
         int position = bookSpinner.getSelectedItemPosition();
-        if ((position < 0) || (position >= bookSlots.size())) {
+        if ((position < 0) || (position >= bookIds.size())) {
             setStatus("请选择要删除的词书");
             return;
         }
-        int slot = bookSlots.get(position);
+        int id = bookIds.get(position);
         bookListLoaded = false;
         clearTitleFetch();
-        appendLog("delete book slot " + slot);
+        appendLog("delete book id " + id);
         setStatus("正在删除词书...");
-        writeCommand(new byte[]{0x15, (byte) slot});
+        writeCommand(new byte[]{0x15, (byte) (id & 0xFF),
+                (byte) ((id >> 8) & 0xFF)});
     }
 
     private void handleResponse(byte[] value) {
@@ -1373,7 +1510,7 @@ public class MainActivity extends Activity {
                 connectRefreshStep = 0;
                 handler.post(() -> {
                     if (gatt != null) {
-                        writeCommand(new byte[]{0x13});
+                        requestStorageInfo(true);
                     }
                 });
             } else {
@@ -1388,8 +1525,14 @@ public class MainActivity extends Activity {
             return;
         }
 
-        if ((command == 0x93) && (value.length >= 7)) {
-            handleBookList(value);
+        if (command == 0x93) {
+            if (value.length >= 7) {
+                handleBookList(value);
+            } else {
+                listFetchActive = false;
+                appendLog("book list response too short");
+                setStatus("获取词书列表失败");
+            }
             return;
         }
 
@@ -1397,7 +1540,7 @@ public class MainActivity extends Activity {
             if (status == 0) {
                 appendLog("book delete complete");
                 setStatus("词书已删除");
-                handler.postDelayed(() -> writeCommand(new byte[]{0x13}), 700);
+                handler.postDelayed(() -> requestStorageInfo(true), 700);
             } else {
                 appendLog("book delete rejected");
                 setStatus("删除失败");
@@ -1411,6 +1554,11 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if (command == 0x97) {
+            handleStorageInfo(status, value);
+            return;
+        }
+
         if ((uploadState == UPLOAD_WAIT_BEGIN) && (command == 0x90)) {
             if (status == 0) {
                 uploadBeginResponse = true;
@@ -1419,7 +1567,7 @@ public class MainActivity extends Activity {
                     handler.postDelayed(this::sendNextUploadChunk, 30);
                 }
             } else {
-                setStatus("下载被拒绝（无可用槽位或空间不足）");
+                setStatus("下载被拒绝（空间不足或数据错误）");
                 abortUpload("begin rejected: no space");
             }
             return;
@@ -1431,7 +1579,7 @@ public class MainActivity extends Activity {
             if (status == 0) {
                 setStatus("词书下载完成");
                 appendLog("wordbook upload complete");
-                handler.postDelayed(() -> writeCommand(new byte[]{0x13}), 700);
+                handler.postDelayed(() -> requestStorageInfo(true), 700);
             } else {
                 setStatus("下载被拒绝（合并空间或数据错误）");
                 appendLog("wordbook upload rejected");
@@ -1468,6 +1616,11 @@ public class MainActivity extends Activity {
             if (status == 0) {
                 appendLog("screensaver image uploaded");
                 setStatus("屏保图片已保存");
+                handler.postDelayed(() -> {
+                    if (gatt != null) {
+                        requestStorageInfo(false);
+                    }
+                }, 100);
             } else {
                 appendLog("screensaver image rejected status=" + status);
                 setStatus("上传被拒绝");
@@ -1478,6 +1631,13 @@ public class MainActivity extends Activity {
         if (command == 0xA2) {
             appendLog("screensaver image delete status=" + status);
             setStatus(status == 0 ? "已恢复默认屏保" : "删除屏保图片失败");
+            if (status == 0) {
+                handler.postDelayed(() -> {
+                    if (gatt != null) {
+                        requestStorageInfo(false);
+                    }
+                }, 100);
+            }
             return;
         }
 
@@ -1488,52 +1648,78 @@ public class MainActivity extends Activity {
     }
 
     private void handleBookList(byte[] value) {
-        int mask = value[2] & 0xFF;
-        final List<Integer> slots = new ArrayList<>();
-        final List<String> labels = new ArrayList<>();
-        StringBuilder summary = new StringBuilder();
-        int totalWords = 0;
-        Arrays.fill(bookTitles, "");
-        Arrays.fill(bookCounts, 0);
-
-        for (int i = 0; i < 4; i++) {
-            if ((mask & (1 << i)) != 0) {
-                int words = value[3 + i] & 0xFF;
-                bookCounts[i] = words;
-                totalWords += words;
-                slots.add(i);
-                labels.add("词书 " + (i + 1) + " · " + words + " 词");
-                if (summary.length() > 0) {
-                    summary.append(", ");
-                }
-                summary.append("slot ").append(i).append("=").append(words).append("词");
+        int status = value[1] & 0xFF;
+        if (status != 0) {
+            listFetchActive = false;
+            appendLog("book list failed status=" + status);
+            setStatus("获取词书列表失败");
+            return;
+        }
+        int total = (value[2] & 0xFF) | ((value[3] & 0xFF) << 8);
+        int offset = (value[4] & 0xFF) | ((value[5] & 0xFF) << 8);
+        int pageCount = value[6] & 0xFF;
+        if (value.length < (7 + pageCount * 3)) {
+            listFetchActive = false;
+            return;
+        }
+        if (!listFetchActive || (offset == 0)) {
+            pageBookIds.clear();
+            pageBookCounts.clear();
+            listFetchActive = true;
+        }
+        for (int i = 0; i < pageCount; i++) {
+            int base = 7 + i * 3;
+            int id = (value[base] & 0xFF) | ((value[base + 1] & 0xFF) << 8);
+            int words = value[base + 2] & 0xFF;
+            if (!pageBookIds.contains(id)) {
+                pageBookIds.add(id);
+                pageBookCounts.put(id, words);
             }
         }
-        if (labels.isEmpty()) {
-            labels.add("暂无词书");
+        int next = offset + pageCount;
+        if ((next < total) && (pageCount > 0)) {
+            requestBookList(next);
+            return;
         }
 
-        final int bookCount = slots.size();
-        final int total = totalWords;
-        bookSlots.clear();
-        bookSlots.addAll(slots);
+        listFetchActive = false;
+        bookIds.clear();
+        bookIds.addAll(pageBookIds);
+        bookCounts.clear();
+        bookCounts.putAll(pageBookCounts);
+        bookTitles.clear();
         bookLabels.clear();
-        bookLabels.addAll(labels);
+        StringBuilder summary = new StringBuilder();
+        int totalWords = 0;
+        for (int id : bookIds) {
+            int words = bookCounts.containsKey(id) ? bookCounts.get(id) : 0;
+            totalWords += words;
+            bookLabels.add("词书 #" + id + " · " + words + " 词");
+            if (summary.length() > 0) {
+                summary.append(", ");
+            }
+            summary.append("id ").append(id).append("=").append(words).append("词");
+        }
+        if (bookLabels.isEmpty()) {
+            bookLabels.add("暂无词书");
+        }
         bookListLoaded = true;
-
+        final int bookCount = bookIds.size();
+        final int totalWordCount = totalWords;
+        final String listSummary = summary.toString();
         runOnUiThread(() -> {
             bookAdapter.notifyDataSetChanged();
             bookSpinner.setSelection(0);
             bookSummaryView.setText(bookCount == 0
                     ? "暂无已下载词书"
-                    : ("共 " + bookCount + " 本词书 · 合计 " + total + " 词"));
+                    : ("共 " + bookCount + " 本词书 · 合计 " + totalWordCount + " 词"));
             setStatus(bookCount == 0 ? "没有已下载的词书" : "词书列表已更新");
         });
-        appendLog("book list mask=0x" + Integer.toHexString(mask)
-                + (summary.length() > 0 ? " [" + summary + "]" : " empty"));
+        appendLog("book list total=" + total
+                + (listSummary.isEmpty() ? " empty" : " [" + listSummary + "]"));
 
         clearTitleFetch();
-        titleQueue.addAll(slots);
+        titleQueue.addAll(bookIds);
         requestNextTitle();
     }
 
@@ -1551,7 +1737,9 @@ public class MainActivity extends Activity {
         titleBytes = new ByteArrayOutputStream();
         handler.post(() -> {
             if ((gatt != null) && (titleSlot == (int) slot)) {
-                writeCommand(new byte[]{0x16, (byte) (int) slot, 0});
+                writeCommand(new byte[]{0x16,
+                        (byte) ((int) slot & 0xFF),
+                        (byte) (((int) slot >> 8) & 0xFF), 0});
             }
         });
     }
@@ -1590,7 +1778,10 @@ public class MainActivity extends Activity {
             handler.post(() -> {
                 if ((gatt != null) && (titleSlot == slot) &&
                         (titleOffset == nextOffset)) {
-                    writeCommand(new byte[]{0x16, (byte) slot, (byte) nextOffset});
+                    writeCommand(new byte[]{0x16,
+                            (byte) (slot & 0xFF),
+                            (byte) ((slot >> 8) & 0xFF),
+                            (byte) nextOffset});
                 }
             });
         }
@@ -1602,9 +1793,9 @@ public class MainActivity extends Activity {
         titleTotal = 0;
         titleOffset = 0;
         titleBytes = null;
-        if ((slot >= 0) && (slot < 4)) {
-            bookTitles[slot] = title;
-            appendLog("book title slot " + slot + ": "
+        if (slot >= 0) {
+            bookTitles.put(slot, title);
+            appendLog("book title id " + slot + ": "
                     + (title.isEmpty() ? "(无标题)" : title));
             runOnUiThread(this::updateBookLabels);
         }
@@ -1613,11 +1804,12 @@ public class MainActivity extends Activity {
 
     private void updateBookLabels() {
         List<String> labels = new ArrayList<>();
-        for (int slot : bookSlots) {
-            String title = (slot >= 0 && slot < 4) ? bookTitles[slot] : "";
+        for (int id : bookIds) {
+            String title = bookTitles.containsKey(id) ? bookTitles.get(id) : "";
             String prefix = (title != null && !title.isEmpty())
-                    ? title : ("词书 " + (slot + 1));
-            labels.add(prefix + " · " + bookCounts[slot] + " 词");
+                    ? title : ("词书 #" + id);
+            int words = bookCounts.containsKey(id) ? bookCounts.get(id) : 0;
+            labels.add(prefix + " · " + words + " 词");
         }
         if (labels.isEmpty()) {
             labels.add("暂无词书");

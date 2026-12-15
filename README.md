@@ -7,15 +7,19 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - Build: Android Studio / Gradle 9.1.0 / AGP 9.0.1
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
 
-## 功能（v1.0）
+## 功能（v1.1）
 
 - 扫描并自动连接 `WordCard`，发现自定义服务并订阅 Response / Progress 通知
 - 连接后自动刷新设备状态、屏保配置和词书列表，实时显示词数、进度、熟悉数、模式
 - 词书管理：
   - 下载内置 8 词示例词书（带标题）
   - 导入 JSON / CSV 词书文件并下载到设备（自动生成 16×16 中文字形，校验 32 词 / 256 字形 / 16 KB 限制）
-  - 获取词书列表并按标题显示各词书（通过 `GET_BOOK_TITLE` 分片读取），删除所选词书
+  - 获取词书列表：支持动态数量词书的分页列表（`LIST_BOOKS(offset)`）并按标题显示
+    （通过 `GET_BOOK_TITLE(id)` 分片读取），删除所选词书
   - 所有已下载词书在固件端自动合并参与学习；排除词书需通过 APP 删除
+  - 显示设备文件系统容量（`GET_STORAGE 0x17`：总容量/已用/可用）；每次下载词书前
+    先实时查询容量并比较词书包大小，空间不足直接提示并拒绝发送；固件端在开始上传时
+    再次检查容量（double check）
 - 设备控制：刷新进度、重置进度、立即进入屏保、配置屏保开关和超时
 - 自定义屏保图片（两种生成方式）：
   - 从相册选择常规图片，自动居中裁剪/缩放为 152×152 单色位图，支持 Floyd–Steinberg
