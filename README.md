@@ -7,10 +7,10 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - Build: Android Studio / Gradle 9.1.0 / AGP 9.0.1
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
 
-## 功能（v1.3）
+## 功能（v1.4）
 
 - 扫描并自动连接 `WordCard`，发现自定义服务并订阅 Response / Progress 通知
-- 连接后自动刷新设备状态、屏保配置和词书列表，实时显示词数、进度、熟悉数、模式
+- 连接后自动刷新设备状态、屏保配置、固件版本（`GET_FW_VERSION 0x18`）和词书列表，实时显示词数、进度、熟悉数、模式
 - 词书管理：
   - 下载内置 8 词示例词书（带标题）
   - 导入 JSON / CSV 词书文件并下载到设备（自动生成 16×16 中文字形；已取消单本
@@ -32,9 +32,19 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
   - 涂鸦画板：类似 Windows 画图，支持自由涂画、画笔粗细调节、撤销/清空、添加文字，
     完成后生成普通图片并转换为 152×152 单色屏保图片，预览后上传到设备
   - 支持「恢复默认」：删除设备 SPI Flash 中的自定义图片，屏保回退到固件内置默认图片
+- 固件升级（OTA，v1.4 新增）：
+  - 显示当前设备固件版本与设备报告的最大 OTA 字节数（160 KB）
+  - 选择固件工程生成的 `wordcard.bin`，APP 计算标准 CRC32 并弹窗确认大小/CRC 后开始升级
+  - 发送 `OTA_BEGIN(0x30, size, crc32)`，通过 Data 特征流式发送固件（40 ms 间隔，每 4 KB 日志进度），
+    完成后发送 `OTA_END(0x31)`；设备校验 CRC32 后写入备用 Bank 并自动重启，由 Bootloader
+    复制到运行区；APP 等待约 3.5 秒自动重连并读取新固件版本
+  - 新协议响应：`0x98` 固件版本、`0xB0` OTA 开始、`0xB1` OTA 结束、`0xB2` OTA 中止；
+    旧版固件不支持时自动降级忽略
+  - 升级失败、断开或设备拒绝时自动提示并发送 `OTA_ABORT(0x32)`，不影响旧固件运行
 - 高级/调试控制（默认折叠）：读取 Info / Progress 特征、标记/取消熟悉指定词
 - 命令写入改为串行队列 + GATT 忙自动重试，避免在通知回调中紧接着写命令时偶发 `writeCharacteristic=false` 导致上传卡住
 - 日志框支持 Copy log / Clear log，每行带时间戳，日志区独立上下滚动
+- 固件版本号 `APP_VERSION = "1.4"`，`versionCode = 14`
 - 连接期间保持屏幕常亮并请求高优先级连接
 
 模式切换已移到设备端（长按 × 3 秒），APP 不再发送模式命令。备忘录功能已按需求移除。

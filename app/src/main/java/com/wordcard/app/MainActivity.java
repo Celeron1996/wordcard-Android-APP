@@ -2,6 +2,7 @@ package com.wordcard.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
@@ -66,6 +67,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.zip.CRC32;
 
 public class MainActivity extends Activity {
 
@@ -83,7 +85,9 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final String APP_VERSION = "1.3";
+    private static final int REQ_PICK_FIRMWARE = 205;
+    private static final String APP_VERSION = "1.4";
+    private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
 
     private static final int MAX_TOTAL_WORDS = 8192;
     private static final int MAX_TOTAL_GLYPHS = 2048;
@@ -115,6 +119,7 @@ public class MainActivity extends Activity {
     private TextView deviceSummaryView;
     private TextView bookSummaryView;
     private TextView storageSummaryView;
+    private TextView otaSummaryView;
     private TextView logView;
     private ScrollView logScrollView;
     private EditText indexView;
@@ -181,6 +186,25 @@ public class MainActivity extends Activity {
     private boolean mediaBeginWritten;
     private boolean mediaBeginResponse;
 
+    private static final int OTA_IDLE = 0;
+    private static final int OTA_WAIT_BEGIN = 1;
+    private static final int OTA_SENDING = 2;
+    private static final int OTA_WAIT_END = 3;
+    private static final int OTA_WAITING_REBOOT = 4;
+
+    private int otaState = OTA_IDLE;
+    private byte[] otaPayload;
+    private String otaFileName = "";
+    private long otaCrc;
+    private int otaOffset;
+    private int otaChunkLength;
+    private boolean otaChunkInFlight;
+    private boolean otaBeginWritten;
+    private boolean otaBeginResponse;
+    private boolean otaReconnectPending;
+    private String deviceFwVersion = "";
+    private int otaMaxSize = OTA_MAX_SIZE_DEFAULT;
+
     private static class ImportedBook {
         String title;
         final List<String[]> words = new ArrayList<>();
@@ -230,12 +254,16 @@ public class MainActivity extends Activity {
                 appendLog("GATT connected, status=" + status);
                 currentMtu = 23;
                 servicesRequested = true;
+                updateOtaSummary(true);
                 try {
                     g.discoverServices();
                 } catch (SecurityException e) {
                     appendLog("discoverServices: " + e);
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                if ((otaState != OTA_IDLE) && (otaState != OTA_WAITING_REBOOT)) {
+                    appendLog("OTA interrupted by disconnect");
+                }
                 setStatus("Disconnected, status=" + status);
                 appendLog("GATT disconnected, status=" + status);
                 closeGatt();
@@ -340,7 +368,9 @@ public class MainActivity extends Activity {
             }
             appendLog("write " + shortUuid(ch.getUuid()) + " status=" + status);
             if (DATA_UUID.equals(ch.getUuid())) {
-                if ((mediaState == MEDIA_SENDING) && mediaChunkInFlight) {
+                if ((otaState == OTA_SENDING) && otaChunkInFlight) {
+                    handleOtaDataWrite(status);
+                } else if ((mediaState == MEDIA_SENDING) && mediaChunkInFlight) {
                     handleMediaDataWrite(status);
                 } else {
                     handleDataWrite(status);
@@ -348,6 +378,17 @@ public class MainActivity extends Activity {
                 handler.postDelayed(MainActivity.this::pumpCommandQueue, 10);
             } else if (CMD_UUID.equals(ch.getUuid())) {
                 commandWriteInFlight = false;
+                if (otaState == OTA_WAIT_BEGIN) {
+                    if (status == BluetoothGatt.GATT_SUCCESS) {
+                        otaBeginWritten = true;
+                        if (otaBeginResponse) {
+                            otaState = OTA_SENDING;
+                            handler.postDelayed(MainActivity.this::sendNextOtaChunk, 30);
+                        }
+                    } else {
+                        failOta("begin write status=" + status);
+                    }
+                }
                 if (uploadState == UPLOAD_WAIT_BEGIN) {
                     if (status == BluetoothGatt.GATT_SUCCESS) {
                         uploadBeginWritten = true;
@@ -419,7 +460,7 @@ public class MainActivity extends Activity {
 
     private void startAutoRefresh() {
         if (autoRefreshStarted || (gatt == null) || (cmdChar == null) ||
-                (uploadState != UPLOAD_IDLE)) {
+                isTransferBusy()) {
             return;
         }
         autoRefreshStarted = true;
@@ -446,6 +487,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        otaReconnectPending = false;
+        handler.removeCallbacksAndMessages(null);
         stopScan();
         closeGatt();
         super.onDestroy();
@@ -487,7 +530,10 @@ public class MainActivity extends Activity {
         LinearLayout connRow = addRow(root);
         addWeightedButton(connRow, "扫描并连接", v -> startScan());
         addWeightedButton(connRow, "重新连接", v -> connect());
-        addWeightedButton(connRow, "断开", v -> closeGatt());
+        addWeightedButton(connRow, "断开", v -> {
+            otaReconnectPending = false;
+            closeGatt();
+        });
 
         addSectionTitle(root, "设备状态");
         deviceSummaryView = new TextView(this);
@@ -516,7 +562,7 @@ public class MainActivity extends Activity {
         root.addView(storageSummaryView);
 
         addHint(root, "所有已下载词书会自动合并参与学习；如需排除某本词书请删除它。"
-                + "单本上限 32 词 / 256 字形 / 16 KB。");
+                + "支持大词书流式上传；合并上限为总词数 8192、不同字形 2048。");
 
         LinearLayout bookActionRow1 = addRow(root);
         addWeightedButton(bookActionRow1, "下载示例词书", v -> startDemoUpload());
@@ -591,6 +637,22 @@ public class MainActivity extends Activity {
         LinearLayout screenButtons2 = addRow(root);
         addWeightedButton(screenButtons2, "上传屏保", v -> uploadScreenImage());
         addWeightedButton(screenButtons2, "恢复默认", v -> deleteScreenImage());
+
+        addSectionTitle(root, "固件升级 (OTA)");
+        otaSummaryView = new TextView(this);
+        otaSummaryView.setText("设备固件：未连接");
+        otaSummaryView.setTextSize(13);
+        otaSummaryView.setTextColor(Color.rgb(70, 70, 70));
+        otaSummaryView.setPadding(0, dp(2), 0, dp(4));
+        root.addView(otaSummaryView);
+
+        addHint(root, "选择固件工程编译生成的 wordcard.bin（最大 160 KB）。设备端按 CRC32 "
+                + "校验后写入备用 Bank，重启时由 Bootloader 再次校验并复制到运行区；"
+                + "升级失败或断电会保留原固件。无需签名/密钥。");
+
+        LinearLayout otaButtons = addRow(root);
+        addWeightedButton(otaButtons, "选择固件并升级", v -> pickFirmwareFile());
+        addWeightedButton(otaButtons, "读取固件版本", v -> writeCommand(new byte[]{0x18}));
 
         advancedToggle = new Button(this);
         advancedToggle.setText("显示高级/调试控制");
@@ -764,6 +826,7 @@ public class MainActivity extends Activity {
             setStatus("BLE scanner unavailable");
             return;
         }
+        otaReconnectPending = false;
         closeGatt();
         target = null;
         scanning = true;
@@ -837,6 +900,9 @@ public class MainActivity extends Activity {
         mediaChunkInFlight = false;
         mediaBeginWritten = false;
         mediaBeginResponse = false;
+        resetOtaState();
+        deviceFwVersion = "";
+        otaMaxSize = OTA_MAX_SIZE_DEFAULT;
         bookListLoaded = false;
         listFetchActive = false;
         pageBookIds.clear();
@@ -863,6 +929,9 @@ public class MainActivity extends Activity {
                 }
                 if (deviceSummaryView != null) {
                     deviceSummaryView.setText("尚未连接");
+                }
+                if (otaSummaryView != null) {
+                    otaSummaryView.setText("设备固件：未连接");
                 }
             });
         }
@@ -946,8 +1015,15 @@ public class MainActivity extends Activity {
             commandWriteInFlight = false;
             return;
         }
+        if (otaState == OTA_SENDING) {
+            if (!commandQueue.isEmpty()) {
+                handler.postDelayed(this::pumpCommandQueue, 50);
+            }
+            return;
+        }
         if (((uploadState == UPLOAD_SENDING) && uploadChunkInFlight) ||
-                ((mediaState == MEDIA_SENDING) && mediaChunkInFlight)) {
+                ((mediaState == MEDIA_SENDING) && mediaChunkInFlight) ||
+                ((otaState == OTA_SENDING) && otaChunkInFlight)) {
             handler.postDelayed(this::pumpCommandQueue, 30);
             return;
         }
@@ -1046,7 +1122,7 @@ public class MainActivity extends Activity {
 
     private boolean isTransferBusy() {
         return (uploadState != UPLOAD_IDLE) || (mediaState != MEDIA_IDLE) ||
-                (pendingUpload != null);
+                (otaState != OTA_IDLE) || (pendingUpload != null);
     }
 
     private void resetMediaState() {
@@ -1066,6 +1142,166 @@ public class MainActivity extends Activity {
         if ((gatt != null) && (cmdChar != null)) {
             writeCommand(new byte[]{0x26});
         }
+    }
+
+    private void resetOtaState() {
+        otaState = OTA_IDLE;
+        otaPayload = null;
+        otaFileName = "";
+        otaCrc = 0;
+        otaOffset = 0;
+        otaChunkLength = 0;
+        otaChunkInFlight = false;
+        otaBeginWritten = false;
+        otaBeginResponse = false;
+    }
+
+    private void updateOtaSummary(boolean connected) {
+        final String text;
+        if (!connected) {
+            text = "设备固件：未连接";
+        } else {
+            String version = (deviceFwVersion == null || deviceFwVersion.isEmpty())
+                    ? "未读取" : ("v" + deviceFwVersion);
+            text = "设备固件：" + version + " · OTA 最大 " + formatBytes(otaMaxSize);
+        }
+        runOnUiThread(() -> {
+            if (otaSummaryView != null) {
+                otaSummaryView.setText(text);
+            }
+        });
+    }
+
+    private void failOta(String reason) {
+        boolean wasActive = (otaState != OTA_IDLE) && (otaState != OTA_WAITING_REBOOT);
+        resetOtaState();
+        appendLog("OTA aborted: " + reason);
+        setStatus("固件升级失败: " + reason);
+        if (wasActive && (gatt != null) && (cmdChar != null)) {
+            writeCommand(new byte[]{0x32});
+        }
+    }
+
+    private void reconnectAfterOta() {
+        if (!otaReconnectPending) {
+            return;
+        }
+        otaReconnectPending = false;
+        resetOtaState();
+        if (target == null) {
+            return;
+        }
+        appendLog("reconnect after OTA reboot");
+        setStatus("正在重新连接升级后的设备...");
+        connect();
+    }
+
+    private void pickFirmwareFile() {
+        if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
+            setStatus("请先连接设备");
+            return;
+        }
+        if (isTransferBusy()) {
+            setStatus("正在传输中，请稍候");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, REQ_PICK_FIRMWARE);
+        } catch (Exception e) {
+            appendLog("open firmware picker failed: " + e);
+            setStatus("无法打开文件选择器");
+        }
+    }
+
+    private void startOtaUpload(String fileName, byte[] payload, long crcValue) {
+        if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
+            setStatus("Not connected");
+            return;
+        }
+        if (isTransferBusy()) {
+            setStatus("正在传输中，请稍候");
+            return;
+        }
+        if ((payload == null) || (payload.length < 64) ||
+                (payload.length > otaMaxSize)) {
+            setStatus("固件文件大小无效");
+            return;
+        }
+        otaPayload = payload;
+        otaFileName = (fileName == null) ? "" : fileName;
+        otaCrc = crcValue & 0xFFFFFFFFL;
+        otaOffset = 0;
+        otaChunkLength = 0;
+        otaChunkInFlight = false;
+        otaBeginWritten = false;
+        otaBeginResponse = false;
+        otaState = OTA_WAIT_BEGIN;
+        appendLog("OTA download: file=" + otaFileName + " bytes=" + payload.length
+                + " crc32=" + String.format(Locale.US, "%08X", otaCrc));
+        setStatus("正在准备固件升级（擦除备用区）...");
+        writeCommand(new byte[]{0x30,
+                (byte) (payload.length & 0xFF),
+                (byte) ((payload.length >> 8) & 0xFF),
+                (byte) ((payload.length >> 16) & 0xFF),
+                (byte) ((payload.length >> 24) & 0xFF),
+                (byte) (otaCrc & 0xFF),
+                (byte) ((otaCrc >> 8) & 0xFF),
+                (byte) ((otaCrc >> 16) & 0xFF),
+                (byte) ((otaCrc >> 24) & 0xFF)});
+    }
+
+    private void sendNextOtaChunk() {
+        if (otaState != OTA_SENDING) {
+            return;
+        }
+        if ((otaPayload == null) || (otaOffset >= otaPayload.length)) {
+            otaState = OTA_WAIT_END;
+            handler.postDelayed(() -> {
+                if ((gatt != null) && (otaState == OTA_WAIT_END)) {
+                    writeCommand(new byte[]{0x31});
+                }
+            }, 50);
+            return;
+        }
+        int length = Math.min(Math.min(currentMtu - 3, 240),
+                otaPayload.length - otaOffset);
+        byte[] chunk = Arrays.copyOfRange(otaPayload, otaOffset,
+                otaOffset + length);
+        otaChunkLength = length;
+        otaChunkInFlight = true;
+        dataChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        dataChar.setValue(chunk);
+        try {
+            if (!gatt.writeCharacteristic(dataChar)) {
+                otaChunkInFlight = false;
+                failOta("data write returned false");
+            }
+        } catch (SecurityException e) {
+            otaChunkInFlight = false;
+            failOta("data write exception");
+        }
+    }
+
+    private void handleOtaDataWrite(int status) {
+        if ((otaState != OTA_SENDING) || !otaChunkInFlight) {
+            return;
+        }
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            otaChunkInFlight = false;
+            failOta("data write status=" + status);
+            return;
+        }
+        int previousOffset = otaOffset;
+        otaOffset += otaChunkLength;
+        otaChunkInFlight = false;
+        if (((otaOffset / 4096) != (previousOffset / 4096)) ||
+                (otaOffset >= otaPayload.length)) {
+            appendLog("OTA uploaded " + otaOffset + "/" + otaPayload.length);
+        }
+        handler.postDelayed(this::sendNextOtaChunk, 40);
     }
 
     private void uploadScreenImage() {
@@ -1571,10 +1807,10 @@ public class MainActivity extends Activity {
             });
             appendLog("screensaver: enabled=" + enabled + " timeout=" + timeout + "s");
             if (connectRefreshStep == 2) {
-                connectRefreshStep = 0;
+                connectRefreshStep = 3;
                 handler.post(() -> {
                     if (gatt != null) {
-                        requestStorageInfo(true);
+                        writeCommand(new byte[]{0x18});
                     }
                 });
             } else {
@@ -1620,6 +1856,35 @@ public class MainActivity extends Activity {
 
         if (command == 0x97) {
             handleStorageInfo(status, value);
+            return;
+        }
+
+        if (command == 0x98) {
+            if ((status == 0) && (value.length >= 9)) {
+                int major = value[2] & 0xFF;
+                int minor = value[3] & 0xFF;
+                int patch = value[4] & 0xFF;
+                long maxSize = readU32(value, 5);
+                deviceFwVersion = major + "." + minor + "." + patch;
+                if ((maxSize >= 1024) && (maxSize <= 1024L * 1024L)) {
+                    otaMaxSize = (int) maxSize;
+                }
+                appendLog("firmware version " + deviceFwVersion
+                        + " otaMax=" + otaMaxSize);
+            } else {
+                appendLog("firmware version query failed status=" + status);
+            }
+            updateOtaSummary(true);
+            if (connectRefreshStep == 3) {
+                connectRefreshStep = 0;
+                handler.post(() -> {
+                    if (gatt != null) {
+                        requestStorageInfo(true);
+                    }
+                });
+            } else {
+                setStatus(status == 0 ? "已读取固件版本" : "读取固件版本失败");
+            }
             return;
         }
 
@@ -1707,6 +1972,45 @@ public class MainActivity extends Activity {
 
         if (command == 0xA6) {
             appendLog("media abort ack status=" + status);
+            return;
+        }
+
+        if (command == 0xB0) {
+            if (otaState != OTA_WAIT_BEGIN) {
+                return;
+            }
+            if (status == 0) {
+                otaBeginResponse = true;
+                if (otaBeginWritten) {
+                    otaState = OTA_SENDING;
+                    handler.postDelayed(this::sendNextOtaChunk, 30);
+                }
+            } else {
+                failOta("begin rejected status=" + status);
+            }
+            return;
+        }
+
+        if (command == 0xB1) {
+            if (otaState != OTA_WAIT_END) {
+                return;
+            }
+            if (status == 0) {
+                otaState = OTA_WAITING_REBOOT;
+                otaChunkInFlight = false;
+                otaPayload = null;
+                appendLog("OTA upload complete, device rebooting");
+                setStatus("固件升级完成，设备重启中...");
+                otaReconnectPending = true;
+                handler.postDelayed(this::reconnectAfterOta, 3500);
+            } else {
+                failOta("device rejected firmware status=" + status);
+            }
+            return;
+        }
+
+        if (command == 0xB2) {
+            appendLog("OTA abort ack status=" + status);
             return;
         }
     }
@@ -2152,6 +2456,37 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        if (requestCode == REQ_PICK_FIRMWARE) {
+            try {
+                final byte[] firmware = readBytesFromUri(uri, otaMaxSize);
+                if (firmware.length < 64) {
+                    throw new IllegalArgumentException("固件文件过小");
+                }
+                CRC32 crc = new CRC32();
+                crc.update(firmware);
+                final long crcValue = crc.getValue() & 0xFFFFFFFFL;
+                final String firmwareName = getDisplayName(uri);
+                final String crcText = String.format(Locale.US, "%08X", crcValue);
+                appendLog("firmware: file=" + firmwareName + " bytes=" + firmware.length
+                        + " crc32=" + crcText);
+                new AlertDialog.Builder(this)
+                        .setTitle("确认固件升级")
+                        .setMessage("文件：" + firmwareName
+                                + "\n大小：" + firmware.length + " 字节"
+                                + "\nCRC32：" + crcText
+                                + "\n\n升级期间请保持手机靠近设备，不要断开连接或断电。"
+                                + "设备端会校验 CRC32 并写入备用 Bank，完成后自动重启。")
+                        .setPositiveButton("开始升级", (dialog, which) ->
+                                startOtaUpload(firmwareName, firmware, crcValue))
+                        .setNegativeButton("取消", null)
+                        .show();
+            } catch (Exception e) {
+                String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
+                appendLog("load firmware failed: " + message);
+                setStatus("读取固件失败: " + message);
+            }
+            return;
+        }
         if ((requestCode != REQ_PICK_JSON) && (requestCode != REQ_PICK_CSV)) {
             return;
         }
@@ -2219,6 +2554,27 @@ public class MainActivity extends Activity {
                 out.write(buffer, 0, read);
             }
             return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private byte[] readBytesFromUri(Uri uri, int maxBytes) throws Exception {
+        try (InputStream input = getContentResolver().openInputStream(uri)) {
+            if (input == null) {
+                throw new IllegalStateException("无法读取文件");
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            int total = 0;
+            while ((read = input.read(buffer)) > 0) {
+                total += read;
+                if (total > maxBytes) {
+                    throw new IllegalArgumentException("固件文件过大（最大 "
+                            + maxBytes + " 字节）");
+                }
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
         }
     }
 
