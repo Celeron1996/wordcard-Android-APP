@@ -83,11 +83,13 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final String APP_VERSION = "1.1";
+    private static final String APP_VERSION = "1.3";
 
-    private static final int MAX_WORDS_PER_BOOK = 32;
-    private static final int MAX_GLYPHS_PER_BOOK = 256;
-    private static final int MAX_PACKAGE_BYTES = 16384;
+    private static final int MAX_TOTAL_WORDS = 8192;
+    private static final int MAX_TOTAL_GLYPHS = 2048;
+    private static final int MAX_WORD_BYTES = 63;
+    private static final int MAX_PHONETIC_BYTES = 63;
+    private static final int MAX_MEANING_BYTES = 255;
 
     private static final int MEDIA_WIDTH = 152;
     private static final int MEDIA_HEIGHT = 152;
@@ -95,6 +97,8 @@ public class MainActivity extends Activity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ArrayDeque<BluetoothGattCharacteristic> descriptorQueue = new ArrayDeque<>();
+    private final ArrayDeque<byte[]> commandQueue = new ArrayDeque<>();
+    private boolean commandWriteInFlight;
 
     private BluetoothAdapter adapter;
     private BluetoothLeScanner scanner;
@@ -341,7 +345,9 @@ public class MainActivity extends Activity {
                 } else {
                     handleDataWrite(status);
                 }
+                handler.postDelayed(MainActivity.this::pumpCommandQueue, 10);
             } else if (CMD_UUID.equals(ch.getUuid())) {
+                commandWriteInFlight = false;
                 if (uploadState == UPLOAD_WAIT_BEGIN) {
                     if (status == BluetoothGatt.GATT_SUCCESS) {
                         uploadBeginWritten = true;
@@ -364,6 +370,7 @@ public class MainActivity extends Activity {
                         failMedia("begin write status=" + status);
                     }
                 }
+                handler.postDelayed(MainActivity.this::pumpCommandQueue, 20);
             }
         }
     };
@@ -815,6 +822,8 @@ public class MainActivity extends Activity {
         infoChar = null;
         dataChar = null;
         descriptorQueue.clear();
+        commandQueue.clear();
+        commandWriteInFlight = false;
         uploadState = UPLOAD_IDLE;
         uploadChunkInFlight = false;
         uploadBeginWritten = false;
@@ -921,15 +930,43 @@ public class MainActivity extends Activity {
             setStatus("Not connected");
             return;
         }
+        final byte[] copy = data.clone();
+        handler.post(() -> {
+            commandQueue.addLast(copy);
+            pumpCommandQueue();
+        });
+    }
+
+    private void pumpCommandQueue() {
+        if (commandWriteInFlight || commandQueue.isEmpty()) {
+            return;
+        }
+        if ((gatt == null) || (cmdChar == null)) {
+            commandQueue.clear();
+            commandWriteInFlight = false;
+            return;
+        }
+        if (((uploadState == UPLOAD_SENDING) && uploadChunkInFlight) ||
+                ((mediaState == MEDIA_SENDING) && mediaChunkInFlight)) {
+            handler.postDelayed(this::pumpCommandQueue, 30);
+            return;
+        }
+        byte[] data = commandQueue.peekFirst();
+        if (data == null) {
+            return;
+        }
         try {
             cmdChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
             cmdChar.setValue(data);
             if (!gatt.writeCharacteristic(cmdChar)) {
-                appendLog("write returned false: " + hex(data));
-            } else {
-                appendLog("write cmd: " + hex(data));
+                handler.postDelayed(this::pumpCommandQueue, 30);
+                return;
             }
+            commandQueue.pollFirst();
+            commandWriteInFlight = true;
+            appendLog("write cmd: " + hex(data));
         } catch (SecurityException e) {
+            commandQueue.clear();
             appendLog("write: " + e);
         }
     }
@@ -977,19 +1014,34 @@ public class MainActivity extends Activity {
                 + " · Flash " + flashKb + " KB");
     }
 
+    private static int readU16(byte[] value, int offset) {
+        return (value[offset] & 0xFF) | ((value[offset + 1] & 0xFF) << 8);
+    }
+
     private void handleProgress(byte[] value) {
-        if ((value == null) || (value.length < 20)) {
+        if ((value == null) || (value.length < 10)) {
             return;
         }
-        int count = value[0] & 0xFF;
-        int index = value[1] & 0xFF;
-        int mode = value[2] & 0xFF;
-        int familiar = 0;
-        for (int i = 3; i < 19; i++) {
-            familiar += Integer.bitCount(value[i] & 0xFF);
+        if ((value[0] & 0xFF) == 2) {
+            int count = readU16(value, 1);
+            int index = readU16(value, 3);
+            int mode = value[5] & 0xFF;
+            int familiar = readU16(value, 6);
+            int status = value[8] & 0xFF;
+            updateProgressSummary(count, index, mode, familiar, status);
+            return;
         }
-        int status = value[19] & 0xFF;
-        updateProgressSummary(count, index, mode, familiar, status);
+        if (value.length >= 20) {
+            int count = value[0] & 0xFF;
+            int index = value[1] & 0xFF;
+            int mode = value[2] & 0xFF;
+            int familiar = 0;
+            for (int i = 3; i < 19; i++) {
+                familiar += Integer.bitCount(value[i] & 0xFF);
+            }
+            int status = value[19] & 0xFF;
+            updateProgressSummary(count, index, mode, familiar, status);
+        }
     }
 
     private boolean isTransferBusy() {
@@ -1327,7 +1379,9 @@ public class MainActivity extends Activity {
         setStatus("正在下载词书...");
         writeCommand(new byte[]{0x10,
                 (byte) (pending.data.length & 0xFF),
-                (byte) ((pending.data.length >> 8) & 0xFF)});
+                (byte) ((pending.data.length >> 8) & 0xFF),
+                (byte) ((pending.data.length >> 16) & 0xFF),
+                (byte) ((pending.data.length >> 24) & 0xFF)});
     }
 
     private static long readU32(byte[] value, int offset) {
@@ -1458,6 +1512,16 @@ public class MainActivity extends Activity {
         int command = value[0] & 0xFF;
         int status = value[1] & 0xFF;
 
+        if ((command == 0x81) && (status == 0) && (value.length >= 12) &&
+                ((value[2] & 0xFF) == 2)) {
+            int count = readU16(value, 3);
+            int index1 = readU16(value, 5);
+            int mode = value[7] & 0xFF;
+            int familiar = readU16(value, 8);
+            int flashKb = readU16(value, 10);
+            updateDeviceSummaryFromInfo(count, index1, mode, familiar, flashKb);
+            return;
+        }
         if ((command == 0x81) && (status == 0) && (value.length >= 9)) {
             int count = value[3] & 0xFF;
             int index1 = value[4] & 0xFF;
@@ -1658,7 +1722,7 @@ public class MainActivity extends Activity {
         int total = (value[2] & 0xFF) | ((value[3] & 0xFF) << 8);
         int offset = (value[4] & 0xFF) | ((value[5] & 0xFF) << 8);
         int pageCount = value[6] & 0xFF;
-        if (value.length < (7 + pageCount * 3)) {
+        if (value.length < (7 + pageCount * 4)) {
             listFetchActive = false;
             return;
         }
@@ -1668,9 +1732,9 @@ public class MainActivity extends Activity {
             listFetchActive = true;
         }
         for (int i = 0; i < pageCount; i++) {
-            int base = 7 + i * 3;
-            int id = (value[base] & 0xFF) | ((value[base + 1] & 0xFF) << 8);
-            int words = value[base + 2] & 0xFF;
+            int base = 7 + i * 4;
+            int id = readU16(value, base);
+            int words = readU16(value, base + 2);
             if (!pageBookIds.contains(id)) {
                 pageBookIds.add(id);
                 pageBookCounts.put(id, words);
@@ -1861,9 +1925,11 @@ public class MainActivity extends Activity {
             abortUpload("data write status=" + status);
             return;
         }
+        int previousOffset = uploadOffset;
         uploadOffset += uploadChunkLength;
         uploadChunkInFlight = false;
-        if (((uploadOffset % 200) == 0) || (uploadOffset >= uploadPackage.length)) {
+        if (((uploadOffset / 4096) != (previousOffset / 4096)) ||
+                (uploadOffset >= uploadPackage.length)) {
             appendLog("uploaded " + uploadOffset + "/" + uploadPackage.length);
         }
         handler.postDelayed(this::sendNextUploadChunk, 40);
@@ -1887,19 +1953,30 @@ public class MainActivity extends Activity {
         if (words == null || words.isEmpty()) {
             throw new IllegalArgumentException("没有词条");
         }
-        if (words.size() > MAX_WORDS_PER_BOOK) {
-            throw new IllegalArgumentException("单本最多 " + MAX_WORDS_PER_BOOK
-                    + " 词，当前 " + words.size() + " 词，请拆分文件");
+        if (words.size() > 65535) {
+            throw new IllegalArgumentException("词条数量超过 65535");
+        }
+        if (words.size() > MAX_TOTAL_WORDS) {
+            throw new IllegalArgumentException("词条数 " + words.size()
+                    + " 超过固件当前总词数上限 " + MAX_TOTAL_WORDS);
         }
         String bookTitle = truncateUtf8((title == null) ? "" : title.trim(), 48);
 
+        List<String[]> normalized = new ArrayList<>(words.size());
         TreeSet<Integer> codepoints = new TreeSet<>();
         for (String[] word : words) {
             if ((word == null) || (word.length < 3) ||
                     word[0].trim().isEmpty() || word[2].trim().isEmpty()) {
                 throw new IllegalArgumentException("存在缺少单词或释义的词条");
             }
-            String all = word[0] + word[1] + word[2];
+            String text = truncateUtf8(word[0].trim(), MAX_WORD_BYTES);
+            String phonetic = truncateUtf8(word[1].trim(), MAX_PHONETIC_BYTES);
+            String meaning = truncateUtf8(word[2].trim(), MAX_MEANING_BYTES);
+            if (text.isEmpty() || meaning.isEmpty()) {
+                throw new IllegalArgumentException("存在缺少单词或释义的词条");
+            }
+            normalized.add(new String[]{text, phonetic, meaning});
+            String all = text + phonetic + meaning;
             for (int i = 0; i < all.length(); ) {
                 int cp = all.codePointAt(i);
                 if (cp >= 0x2E80) {
@@ -1908,9 +1985,12 @@ public class MainActivity extends Activity {
                 i += Character.charCount(cp);
             }
         }
-        if (codepoints.size() > MAX_GLYPHS_PER_BOOK) {
+        if (codepoints.size() > 65535) {
+            throw new IllegalArgumentException("字形数量超过 65535");
+        }
+        if (codepoints.size() > MAX_TOTAL_GLYPHS) {
             throw new IllegalArgumentException("中文字形过多（" + codepoints.size()
-                    + " 个），单本最多 " + MAX_GLYPHS_PER_BOOK + " 个");
+                    + " 个），固件当前最多支持 " + MAX_TOTAL_GLYPHS + " 个不同字形");
         }
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -1919,15 +1999,15 @@ public class MainActivity extends Activity {
         out.write('B');
         out.write('1');
         writeU16(out, 2); /* version 2: includes title string after header */
-        writeU16(out, words.size());
+        writeU16(out, normalized.size());
         writeU16(out, codepoints.size());
         writeU16(out, 0);
         writeUtf8(out, bookTitle);
 
-        for (String[] word : words) {
-            writeUtf8(out, word[0].trim());
-            writeUtf8(out, word[1].trim());
-            writeUtf8(out, word[2].trim());
+        for (String[] word : normalized) {
+            writeUtf8(out, word[0]);
+            writeUtf8(out, word[1]);
+            writeUtf8(out, word[2]);
         }
 
         for (int cp : codepoints) {
@@ -1941,12 +2021,8 @@ public class MainActivity extends Activity {
         }
 
         byte[] data = out.toByteArray();
-        if (data.length > MAX_PACKAGE_BYTES) {
-            throw new IllegalArgumentException("词书包过大（" + data.length
-                    + " 字节），单本最多 " + MAX_PACKAGE_BYTES + " 字节");
-        }
-        appendLog("package: title=" + bookTitle + " words=" + words.size()
-                + " glyphs=" + codepoints.size());
+        appendLog("package: title=" + bookTitle + " words=" + normalized.size()
+                + " glyphs=" + codepoints.size() + " bytes=" + data.length);
         return data;
     }
 

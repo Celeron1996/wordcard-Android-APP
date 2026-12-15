@@ -7,19 +7,24 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - Build: Android Studio / Gradle 9.1.0 / AGP 9.0.1
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
 
-## 功能（v1.1）
+## 功能（v1.3）
 
 - 扫描并自动连接 `WordCard`，发现自定义服务并订阅 Response / Progress 通知
 - 连接后自动刷新设备状态、屏保配置和词书列表，实时显示词数、进度、熟悉数、模式
 - 词书管理：
   - 下载内置 8 词示例词书（带标题）
-  - 导入 JSON / CSV 词书文件并下载到设备（自动生成 16×16 中文字形，校验 32 词 / 256 字形 / 16 KB 限制）
+  - 导入 JSON / CSV 词书文件并下载到设备（自动生成 16×16 中文字形；已取消单本
+    32 词 / 256 字形 / 16 KB 限制，支持大词书流式上传；当前固件上限总词数 8192、
+    不同字形 2048，单词/音标/释义按字节上限 63/63/255 自动截断）
+  - 附带 `samples/sample_large_320.json`（320 词）用于测试大词书导入
   - 获取词书列表：支持动态数量词书的分页列表（`LIST_BOOKS(offset)`）并按标题显示
     （通过 `GET_BOOK_TITLE(id)` 分片读取），删除所选词书
   - 所有已下载词书在固件端自动合并参与学习；排除词书需通过 APP 删除
   - 显示设备文件系统容量（`GET_STORAGE 0x17`：总容量/已用/可用）；每次下载词书前
     先实时查询容量并比较词书包大小，空间不足直接提示并拒绝发送；固件端在开始上传时
-    再次检查容量（double check）
+    再次检查容量（double check）。BEGIN_UPLOAD 使用 u32 长度，支持大包上传并每 4KB 输出日志
+  - 适配新协议：Progress/Info 版本 2（词数/序号/熟悉数均为 u16），词书列表每条
+    16 位 ID + 16 位词数（每页最多 3 条）
 - 设备控制：刷新进度、重置进度、立即进入屏保、配置屏保开关和超时
 - 自定义屏保图片（两种生成方式）：
   - 从相册选择常规图片，自动居中裁剪/缩放为 152×152 单色位图，支持 Floyd–Steinberg
@@ -28,6 +33,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
     完成后生成普通图片并转换为 152×152 单色屏保图片，预览后上传到设备
   - 支持「恢复默认」：删除设备 SPI Flash 中的自定义图片，屏保回退到固件内置默认图片
 - 高级/调试控制（默认折叠）：读取 Info / Progress 特征、标记/取消熟悉指定词
+- 命令写入改为串行队列 + GATT 忙自动重试，避免在通知回调中紧接着写命令时偶发 `writeCharacteristic=false` 导致上传卡住
 - 日志框支持 Copy log / Clear log，每行带时间戳，日志区独立上下滚动
 - 连接期间保持屏幕常亮并请求高优先级连接
 
