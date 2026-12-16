@@ -46,6 +46,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -97,11 +98,13 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "1.8";
+    private static final String APP_VERSION = "1.9";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
     private static final String DEFAULT_CLOUD_BASE_URL = "http://192.168.1.40:8000";
+    private static final String DEVICE_PREFS_NAME = "wordcard_devices";
+    private static final String DEVICE_KEY_PREFIX = "device_";
     private static final int CLOUD_HTTP_TIMEOUT_MS = 8000;
     private static final int CLOUD_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
@@ -134,6 +137,14 @@ public class MainActivity extends Activity {
     private boolean scanning;
     private TextView statusView;
     private TextView deviceSummaryView;
+    private TextView savedDeviceSummaryView;
+    private Spinner savedDeviceSpinner;
+    private ArrayAdapter<String> savedDeviceAdapter;
+    private TextView savedDeviceDetailView;
+    private final List<JSONObject> savedDeviceRecords = new ArrayList<>();
+    private final List<String> savedDeviceAddresses = new ArrayList<>();
+    private final List<String> savedDeviceLabels = new ArrayList<>();
+    private boolean savedSpinnerUpdating;
     private TextView bookSummaryView;
     private TextView storageSummaryView;
     private EditText cloudUrlView;
@@ -182,6 +193,8 @@ public class MainActivity extends Activity {
     private LinearLayout advancedPanel;
     private final SimpleDateFormat logTimeFormat =
             new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
+    private final SimpleDateFormat deviceTimeFormat =
+            new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
 
     private static final int UPLOAD_IDLE = 0;
     private static final int UPLOAD_WAIT_BEGIN = 1;
@@ -315,6 +328,7 @@ public class MainActivity extends Activity {
                 currentMtu = 23;
                 servicesRequested = true;
                 updateOtaSummary(true);
+                persistDeviceConnection();
                 try {
                     g.discoverServices();
                 } catch (SecurityException e) {
@@ -563,6 +577,7 @@ public class MainActivity extends Activity {
             cloudUrlView.setText(prefs.getString(PREF_CLOUD_BASE_URL,
                     DEFAULT_CLOUD_BASE_URL));
         }
+        refreshSavedDeviceList();
         appendLog("app version " + APP_VERSION);
 
         BluetoothManager manager = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
@@ -659,6 +674,54 @@ public class MainActivity extends Activity {
         addWeightedButton(statusRow, "刷新进度", v -> writeCommand(new byte[]{0x02}));
         addWeightedButton(statusRow, "重置进度", v -> writeCommand(new byte[]{0x04}));
         addWeightedButton(statusRow, "进入屏保", v -> writeCommand(new byte[]{0x06}));
+
+        addSectionTitle(root, "本机设备记录");
+        savedDeviceSummaryView = new TextView(this);
+        savedDeviceSummaryView.setText("本机暂无设备记录");
+        savedDeviceSummaryView.setTextSize(13);
+        savedDeviceSummaryView.setTextColor(Color.rgb(70, 70, 70));
+        savedDeviceSummaryView.setPadding(0, dp(2), 0, dp(4));
+        root.addView(savedDeviceSummaryView);
+
+        savedDeviceSpinner = new Spinner(this);
+        savedDeviceAdapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, savedDeviceLabels);
+        savedDeviceAdapter.setDropDownViewResource(
+                android.R.layout.simple_spinner_dropdown_item);
+        savedDeviceSpinner.setAdapter(savedDeviceAdapter);
+        savedDeviceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view,
+                                       int position, long id) {
+                if (!savedSpinnerUpdating) {
+                    updateSavedDeviceDetail();
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+                updateSavedDeviceDetail();
+            }
+        });
+        root.addView(savedDeviceSpinner, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        savedDeviceDetailView = new TextView(this);
+        savedDeviceDetailView.setText("连接一台 WordCard 后会自动在本机保存该设备的数据；"
+                + "不同设备按 BLE 地址区分。");
+        savedDeviceDetailView.setTextSize(12);
+        savedDeviceDetailView.setTextColor(Color.rgb(50, 50, 50));
+        savedDeviceDetailView.setPadding(0, dp(4), 0, dp(4));
+        root.addView(savedDeviceDetailView);
+
+        LinearLayout savedDeviceButtons = addRow(root);
+        addWeightedButton(savedDeviceButtons, "刷新本机记录", v -> refreshSavedDeviceList());
+        addWeightedButton(savedDeviceButtons, "删除所选记录", v -> deleteSelectedDeviceRecord());
+
+        addHint(root, "每台设备最近一次的固件版本、词书摘要、当前词、模式、熟悉数、存储容量"
+                + "保存在本机 SharedPreferences（key 按 BLE MAC 地址区分），不上传云端，"
+                + "也不会下发覆盖设备数据。");
 
         addSectionTitle(root, "词书管理");
         bookSummaryView = new TextView(this);
@@ -1228,7 +1291,275 @@ public class MainActivity extends Activity {
         return (mode == 0) ? "背单词" : "刷词";
     }
 
+    private String currentDeviceAddress() {
+        if (gatt != null) {
+            try {
+                BluetoothDevice device = gatt.getDevice();
+                if (device != null) {
+                    return device.getAddress();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return (target != null) ? target.getAddress() : null;
+    }
+
+    private JSONObject loadDeviceRecord(String address) {
+        JSONObject record = new JSONObject();
+        SharedPreferences prefs = getSharedPreferences(DEVICE_PREFS_NAME, MODE_PRIVATE);
+        String raw = prefs.getString(DEVICE_KEY_PREFIX + address, null);
+        if (raw != null) {
+            try {
+                record = new JSONObject(raw);
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            record.put("address", address);
+        } catch (Exception ignored) {
+        }
+        return record;
+    }
+
+    private void saveDeviceRecord(String address, JSONObject record) {
+        try {
+            record.put("address", address);
+            record.put("last_seen", System.currentTimeMillis());
+        } catch (Exception ignored) {
+        }
+        SharedPreferences prefs = getSharedPreferences(DEVICE_PREFS_NAME, MODE_PRIVATE);
+        prefs.edit().putString(DEVICE_KEY_PREFIX + address, record.toString()).apply();
+        handler.post(this::refreshSavedDeviceList);
+    }
+
+    private void persistDeviceConnection() {
+        String address = currentDeviceAddress();
+        if (address == null) {
+            return;
+        }
+        saveDeviceRecord(address, loadDeviceRecord(address));
+    }
+
+    private void persistDeviceProgress(int count, int index, int mode,
+                                       int familiar, int status) {
+        String address = currentDeviceAddress();
+        if (address == null) {
+            return;
+        }
+        JSONObject record = loadDeviceRecord(address);
+        try {
+            record.put("word_count", count);
+            record.put("index", Math.max(0, index));
+            record.put("mode", mode);
+            record.put("familiar", familiar);
+            if (status >= 0) {
+                record.put("status", status);
+            }
+        } catch (Exception ignored) {
+        }
+        saveDeviceRecord(address, record);
+    }
+
+    private void persistDeviceFirmware(String version, int maxOtaSize) {
+        String address = currentDeviceAddress();
+        if (address == null) {
+            return;
+        }
+        JSONObject record = loadDeviceRecord(address);
+        try {
+            record.put("fw_version", version == null ? "" : version);
+            record.put("ota_max", maxOtaSize);
+        } catch (Exception ignored) {
+        }
+        saveDeviceRecord(address, record);
+    }
+
+    private void persistDeviceStorage() {
+        String address = currentDeviceAddress();
+        if (address == null) {
+            return;
+        }
+        JSONObject record = loadDeviceRecord(address);
+        try {
+            record.put("storage_total", storageTotal);
+            record.put("storage_used", storageUsed);
+            record.put("storage_free", storageFree);
+        } catch (Exception ignored) {
+        }
+        saveDeviceRecord(address, record);
+    }
+
+    private void persistDeviceBooks(int bookCount, int totalWords) {
+        String address = currentDeviceAddress();
+        if (address == null) {
+            return;
+        }
+        JSONObject record = loadDeviceRecord(address);
+        try {
+            record.put("book_count", bookCount);
+            record.put("book_words", totalWords);
+        } catch (Exception ignored) {
+        }
+        saveDeviceRecord(address, record);
+    }
+
+    private void refreshSavedDeviceList() {
+        if ((savedDeviceSpinner == null) || (savedDeviceAdapter == null)) {
+            return;
+        }
+        String selectedAddress = null;
+        int oldPosition = savedDeviceSpinner.getSelectedItemPosition();
+        if ((oldPosition >= 0) && (oldPosition < savedDeviceAddresses.size())) {
+            selectedAddress = savedDeviceAddresses.get(oldPosition);
+        }
+        if (selectedAddress == null) {
+            selectedAddress = currentDeviceAddress();
+        }
+
+        List<JSONObject> records = new ArrayList<>();
+        SharedPreferences prefs = getSharedPreferences(DEVICE_PREFS_NAME, MODE_PRIVATE);
+        for (Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+            String key = entry.getKey();
+            if ((key == null) || !key.startsWith(DEVICE_KEY_PREFIX)) {
+                continue;
+            }
+            Object value = entry.getValue();
+            if (!(value instanceof String)) {
+                continue;
+            }
+            try {
+                JSONObject record = new JSONObject((String) value);
+                String address = record.optString("address",
+                        key.substring(DEVICE_KEY_PREFIX.length()));
+                if (address.isEmpty()) {
+                    continue;
+                }
+                record.put("address", address);
+                records.add(record);
+            } catch (Exception ignored) {
+            }
+        }
+        records.sort((a, b) -> Long.compare(b.optLong("last_seen", 0L),
+                a.optLong("last_seen", 0L)));
+
+        savedDeviceRecords.clear();
+        savedDeviceRecords.addAll(records);
+        savedDeviceAddresses.clear();
+        savedDeviceLabels.clear();
+        for (JSONObject record : savedDeviceRecords) {
+            String address = record.optString("address", "?");
+            String fw = record.optString("fw_version", "");
+            int count = record.optInt("word_count", 0);
+            int index = record.optInt("index", 0);
+            int shown = (count > 0) ? Math.min(index + 1, count) : 0;
+            StringBuilder label = new StringBuilder(address);
+            if (!fw.isEmpty()) {
+                label.append(" · v").append(fw);
+            }
+            if (count > 0) {
+                label.append(" · ").append(count).append("词 当前").append(shown)
+                        .append(" · ").append(modeName(record.optInt("mode", 0)))
+                        .append(" · 熟悉").append(record.optInt("familiar", 0));
+            } else {
+                label.append(" · 暂无进度");
+            }
+            savedDeviceAddresses.add(address);
+            savedDeviceLabels.add(label.toString());
+        }
+        if (savedDeviceLabels.isEmpty()) {
+            savedDeviceLabels.add("暂无设备记录");
+        }
+        int selection = 0;
+        if (selectedAddress != null) {
+            int found = savedDeviceAddresses.indexOf(selectedAddress);
+            if (found >= 0) {
+                selection = found;
+            }
+        }
+        savedSpinnerUpdating = true;
+        savedDeviceAdapter.notifyDataSetChanged();
+        savedDeviceSpinner.setSelection(selection);
+        savedSpinnerUpdating = false;
+        if (savedDeviceSummaryView != null) {
+            savedDeviceSummaryView.setText(savedDeviceRecords.isEmpty()
+                    ? "本机暂无设备记录"
+                    : ("本机已记录 " + savedDeviceRecords.size()
+                    + " 台设备（按 BLE 地址区分）"));
+        }
+        updateSavedDeviceDetail();
+    }
+
+    private void updateSavedDeviceDetail() {
+        if (savedDeviceDetailView == null) {
+            return;
+        }
+        int position = (savedDeviceSpinner == null)
+                ? -1 : savedDeviceSpinner.getSelectedItemPosition();
+        if (savedDeviceRecords.isEmpty() || (position < 0) ||
+                (position >= savedDeviceRecords.size())) {
+            savedDeviceDetailView.setText("连接一台 WordCard 后会自动在本机保存该设备的数据；"
+                    + "不同设备按 BLE 地址区分。");
+            return;
+        }
+        JSONObject record = savedDeviceRecords.get(position);
+        StringBuilder builder = new StringBuilder();
+        builder.append("BLE 地址：").append(record.optString("address", "?"));
+        String fw = record.optString("fw_version", "");
+        builder.append("\n固件：").append(fw.isEmpty() ? "未知" : ("v" + fw));
+        int otaMax = record.optInt("ota_max", 0);
+        if (otaMax > 0) {
+            builder.append(" · OTA 最大 ").append(formatBytes(otaMax));
+        }
+        int count = record.optInt("word_count", 0);
+        int index = record.optInt("index", 0);
+        int shown = (count > 0) ? Math.min(index + 1, count) : 0;
+        builder.append("\n进度：").append(count).append(" 词 · 当前 ")
+                .append(shown).append("/").append(count)
+                .append(" · 熟悉 ").append(record.optInt("familiar", 0))
+                .append(" · ").append(modeName(record.optInt("mode", 0)));
+        int status = record.optInt("status", 0);
+        if ((status & 0x01) != 0) {
+            builder.append(" · 屏保中");
+        }
+        int bookCount = record.optInt("book_count", -1);
+        if (bookCount >= 0) {
+            builder.append("\n词书：").append(bookCount).append(" 本 · 合计 ")
+                    .append(record.optInt("book_words", 0)).append(" 词");
+        }
+        long total = record.optLong("storage_total", 0L);
+        if (total > 0L) {
+            builder.append("\n存储：可用 ")
+                    .append(formatBytes(record.optLong("storage_free", 0L)))
+                    .append(" / 总计 ").append(formatBytes(total));
+        }
+        long lastSeen = record.optLong("last_seen", 0L);
+        if (lastSeen > 0L) {
+            builder.append("\n最后同步：").append(
+                    deviceTimeFormat.format(new Date(lastSeen)));
+        }
+        savedDeviceDetailView.setText(builder.toString());
+    }
+
+    private void deleteSelectedDeviceRecord() {
+        if ((savedDeviceSpinner == null) || savedDeviceAddresses.isEmpty()) {
+            setStatus("没有可删除的本机设备记录");
+            return;
+        }
+        int position = savedDeviceSpinner.getSelectedItemPosition();
+        if ((position < 0) || (position >= savedDeviceAddresses.size())) {
+            setStatus("请选择要删除的设备记录");
+            return;
+        }
+        String address = savedDeviceAddresses.get(position);
+        SharedPreferences prefs = getSharedPreferences(DEVICE_PREFS_NAME, MODE_PRIVATE);
+        prefs.edit().remove(DEVICE_KEY_PREFIX + address).apply();
+        appendLog("device record removed: " + address);
+        setStatus("已删除本机设备记录");
+        refreshSavedDeviceList();
+    }
+
     private void updateProgressSummary(int count, int index, int mode, int familiar, int status) {
+        persistDeviceProgress(count, index, mode, familiar, status);
         int shown = (count <= 0) ? 0 : Math.min(index + 1, count);
         StringBuilder builder = new StringBuilder();
         builder.append("词书 ").append(count).append(" 词 · 当前 ")
@@ -1246,6 +1577,7 @@ public class MainActivity extends Activity {
 
     private void updateDeviceSummaryFromInfo(int count, int index1, int mode,
                                              int familiar, int flashKb) {
+        persistDeviceProgress(count, Math.max(0, index1 - 1), mode, familiar, -1);
         updateDeviceSummary("词书 " + count + " 词 · 当前 " + index1 + "/" + count
                 + " · 熟悉 " + familiar + " · " + modeName(mode)
                 + " · Flash " + flashKb + " KB");
@@ -1846,6 +2178,7 @@ public class MainActivity extends Activity {
         storageUsed = readU32(value, 6);
         storageFree = readU32(value, 10);
         storageKnown = true;
+        persistDeviceStorage();
         final String summary = "存储空间：可用 " + formatBytes(storageFree)
                 + " / 总计 " + formatBytes(storageTotal)
                 + "（已用 " + formatBytes(storageUsed) + "）";
@@ -2054,6 +2387,7 @@ public class MainActivity extends Activity {
                 }
                 appendLog("firmware version " + deviceFwVersion
                         + " otaMax=" + otaMaxSize);
+                persistDeviceFirmware(deviceFwVersion, otaMaxSize);
             } else {
                 appendLog("firmware version query failed status=" + status);
             }
@@ -2261,6 +2595,7 @@ public class MainActivity extends Activity {
         bookListLoaded = true;
         final int bookCount = bookIds.size();
         final int totalWordCount = totalWords;
+        persistDeviceBooks(bookCount, totalWordCount);
         final String listSummary = summary.toString();
         runOnUiThread(() -> {
             bookAdapter.notifyDataSetChanged();

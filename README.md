@@ -7,7 +7,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - Build: Android Studio / Gradle 9.1.0 / AGP 9.0.1
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
 
-## 功能（v1.8）
+## 功能（v1.9）
 
 - 扫描并自动连接 `WordCard`，发现自定义服务并订阅 Response / Progress 通知
 - 连接后自动刷新设备状态、屏保配置、固件版本（`GET_FW_VERSION 0x18`）和词书列表，实时显示词数、进度、熟悉数、模式
@@ -33,6 +33,13 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
     WCB v2 包（16×16 中文字形）并自动通过 BLE 下载到当前设备
   - 学习进度、模式等仍保存在手机本地并按设备 BLE 地址区分，不上传云端
   - 支持 HTTP 明文访问（AndroidManifest `usesCleartextTraffic=true`），后续域名启用 HTTPS
+- 本机设备记录（v1.9 新增）：
+  - 通过 SharedPreferences 文件 `wordcard_devices` 以 `device_<BLE MAC>` 为 key 保存每台设备最近一次数据：
+    固件版本/OTA 上限、词数、当前词序号、模式、熟悉数、屏保状态、词书数量/总词数、存储容量、最后同步时间
+  - 连接、进度通知、GET_INFO、固件版本、GET_STORAGE、LIST_BOOKS 时自动更新对应记录
+  - 「本机设备记录」区域支持下拉查看每台设备的本地数据摘要，以及刷新/删除所选本地记录；
+    删除只清手机本地记录，不影响设备本身
+  - 不做“恢复下发到设备”，也不上传云端，仅作为本地多设备数据管理与查看
 - APP 远程更新（v1.8 新增，复用同一云端地址）：
   - 「检查 APP 更新」：`GET /api/app/latest` 获取 version_code / version_name / size / sha256 / notes，
     与当前安装包的 versionCode 比较
@@ -60,7 +67,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - 高级/调试控制（默认折叠）：读取 Info / Progress 特征、标记/取消熟悉指定词
 - 命令写入改为串行队列 + GATT 忙自动重试，避免在通知回调中紧接着写命令时偶发 `writeCharacteristic=false` 导致上传卡住
 - 日志框支持 Copy log / Clear log，每行带时间戳，日志区独立上下滚动
-- 固件版本号 `APP_VERSION = "1.8"`，`versionCode = 18`
+- 固件版本号 `APP_VERSION = "1.9"`，`versionCode = 19`
 - 修复 OTA 后自动重连：等待旧连接真正断开（设备重启后由 Android 触发 DISCONNECTED）后再延迟重连，避免在旧连接监督超时前关闭/重建 GATT 导致重复连接回调和 `status=8` 超时；自动重连失败时最多重试 3 次，仍失败则提示手动“扫描并连接”
 - 连接期间保持屏幕常亮并请求高优先级连接
 
