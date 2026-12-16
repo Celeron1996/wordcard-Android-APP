@@ -3,6 +3,7 @@ package com.wordcard.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DownloadManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
@@ -16,11 +17,14 @@ import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanRecord;
 import android.bluetooth.le.ScanResult;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -32,9 +36,11 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -91,7 +97,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "1.6";
+    private static final String APP_VERSION = "1.8";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -137,6 +143,19 @@ public class MainActivity extends Activity {
     private final List<CloudBook> cloudBooks = new ArrayList<>();
     private final List<String> cloudBookLabels = new ArrayList<>();
     private boolean cloudBusy;
+    private TextView appUpdateSummaryView;
+    private boolean appUpdateBusy;
+    private String availableUpdateUrl = "";
+    private String availableUpdateVersion = "";
+    private int availableUpdateCode;
+    private long availableUpdateSize;
+    private String availableUpdateSha256 = "";
+    private String availableUpdateNotes = "";
+    private long appUpdateDownloadId = -1;
+    private boolean downloadReceiverRegistered;
+    private BroadcastReceiver downloadReceiver;
+    private Uri pendingInstallUri;
+    private boolean pendingAppUpdateDownload;
     private TextView otaSummaryView;
     private TextView logView;
     private ScrollView logScrollView;
@@ -241,6 +260,15 @@ public class MainActivity extends Activity {
         String title;
         int wordCount;
         long sizeBytes;
+        String downloadUrl;
+    }
+
+    private static class AppUpdateInfo {
+        int versionCode;
+        String versionName;
+        long sizeBytes;
+        String sha256;
+        String notes;
         String downloadUrl;
     }
 
@@ -548,8 +576,30 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (pendingAppUpdateDownload) {
+            if (canInstallPackages()) {
+                pendingAppUpdateDownload = false;
+                downloadAndInstallAppUpdate();
+            }
+        } else if ((pendingInstallUri != null) && canInstallPackages()) {
+            Uri uri = pendingInstallUri;
+            pendingInstallUri = null;
+            launchApkInstall(uri);
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         cancelOtaReconnect();
+        if (downloadReceiverRegistered && (downloadReceiver != null)) {
+            try {
+                unregisterReceiver(downloadReceiver);
+            } catch (Exception ignored) {
+            }
+            downloadReceiverRegistered = false;
+        }
         cloudExecutor.shutdownNow();
         handler.removeCallbacksAndMessages(null);
         stopScan();
@@ -687,6 +737,20 @@ public class MainActivity extends Activity {
 
         addHint(root, "云端无需登录，仅提供词书下载；学习进度和模式保存在手机本地，"
                 + "并按设备 BLE 地址区分。地址栏可随时改为局域网 IP、阿里云 IP 或后续域名。");
+
+        addSectionTitle(root, "APP 更新");
+        appUpdateSummaryView = new TextView(this);
+        appUpdateSummaryView.setText("当前版本 v" + APP_VERSION + " · 尚未检查更新");
+        appUpdateSummaryView.setTextSize(13);
+        appUpdateSummaryView.setTextColor(Color.rgb(70, 70, 70));
+        appUpdateSummaryView.setPadding(0, dp(2), 0, dp(4));
+        root.addView(appUpdateSummaryView);
+
+        LinearLayout appUpdateButtons = addRow(root);
+        addWeightedButton(appUpdateButtons, "检查 APP 更新", v -> checkAppUpdate());
+        addWeightedButton(appUpdateButtons, "下载并安装", v -> downloadAndInstallAppUpdate());
+        addHint(root, "从同一云端地址的 /api/app/latest 检查版本并下载 APK；首次安装需要允许"
+                + "“安装未知应用”。");
 
         addSectionTitle(root, "屏保设置");
         LinearLayout saverRow = new LinearLayout(this);
@@ -2941,6 +3005,273 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private int getCurrentVersionCode() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return (int) info.getLongVersionCode();
+            }
+            return info.versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private boolean canInstallPackages() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                return getPackageManager().canRequestPackageInstalls();
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void openInstallPermissionSettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Exception e) {
+            appendLog("open install settings failed: " + e);
+            setStatus("请到系统设置中允许本应用安装未知应用");
+        }
+    }
+
+    private void launchApkInstall(Uri uri) {
+        if (uri == null) {
+            setStatus("更新文件不存在");
+            return;
+        }
+        Intent install = new Intent(Intent.ACTION_VIEW);
+        install.setDataAndType(uri, "application/vnd.android.package-archive");
+        install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(install);
+            appendLog("app update installer launched");
+            setStatus("已打开安装界面，请确认安装");
+        } catch (Exception e) {
+            appendLog("launch installer failed: " + e);
+            setStatus("无法启动安装界面: " + e);
+        }
+    }
+
+    private void clearAvailableAppUpdate() {
+        availableUpdateUrl = "";
+        availableUpdateVersion = "";
+        availableUpdateCode = 0;
+        availableUpdateSize = 0;
+        availableUpdateSha256 = "";
+        availableUpdateNotes = "";
+    }
+
+    private static AppUpdateInfo parseAppUpdateInfo(String jsonText) throws Exception {
+        JSONObject obj = new JSONObject(jsonText);
+        AppUpdateInfo info = new AppUpdateInfo();
+        info.versionCode = obj.getInt("version_code");
+        info.versionName = obj.optString("version_name", "").trim();
+        if (info.versionName.isEmpty()) {
+            throw new IllegalArgumentException("响应缺少 version_name");
+        }
+        info.sizeBytes = obj.optLong("size_bytes", 0L);
+        info.sha256 = obj.optString("sha256", "").trim();
+        info.notes = obj.optString("notes", "").trim();
+        info.downloadUrl = obj.optString("download_url", "").trim();
+        if (info.downloadUrl.isEmpty()) {
+            throw new IllegalArgumentException("响应缺少 download_url");
+        }
+        return info;
+    }
+
+    private void checkAppUpdate() {
+        if (appUpdateBusy) {
+            setStatus("正在检查更新，请稍候");
+            return;
+        }
+        final String base = getCloudBaseUrl();
+        if (base == null) {
+            return;
+        }
+        final int currentCode = getCurrentVersionCode();
+        appUpdateBusy = true;
+        setStatus("正在检查 APP 更新...");
+        final String checkUrl = resolveCloudUrl(base, "/api/app/latest");
+        appendLog("app update check: GET " + checkUrl);
+        cloudExecutor.execute(() -> {
+            try {
+                byte[] body = httpGetBytes(checkUrl, 64 * 1024);
+                final AppUpdateInfo info = parseAppUpdateInfo(
+                        new String(body, StandardCharsets.UTF_8));
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    appUpdateBusy = false;
+                    if (info.versionCode > currentCode) {
+                        availableUpdateUrl = resolveCloudUrl(base, info.downloadUrl);
+                        availableUpdateVersion = info.versionName;
+                        availableUpdateCode = info.versionCode;
+                        availableUpdateSize = info.sizeBytes;
+                        availableUpdateSha256 = info.sha256;
+                        availableUpdateNotes = info.notes;
+                        String summary = "当前 v" + APP_VERSION + " · 发现新版本 v"
+                                + info.versionName
+                                + (info.sizeBytes > 0
+                                ? ("（" + formatBytes(info.sizeBytes) + "）") : "");
+                        if (!info.notes.isEmpty()) {
+                            summary += " · " + info.notes;
+                        }
+                        appUpdateSummaryView.setText(summary);
+                        appendLog("app update available: v" + info.versionName
+                                + " code=" + info.versionCode
+                                + " size=" + info.sizeBytes
+                                + " sha256=" + info.sha256);
+                        setStatus("发现新版本 v" + info.versionName
+                                + "，点击“下载并安装”");
+                    } else {
+                        clearAvailableAppUpdate();
+                        appUpdateSummaryView.setText("当前版本 v" + APP_VERSION
+                                + " · 已是最新");
+                        appendLog("app update: already latest (remote v"
+                                + info.versionName + " code=" + info.versionCode + ")");
+                        setStatus("当前已是最新版本");
+                    }
+                });
+            } catch (Exception e) {
+                final String message = (e.getMessage() != null)
+                        ? e.getMessage() : e.toString();
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    appUpdateBusy = false;
+                    appendLog("app update check failed: " + message);
+                    setStatus("检查更新失败: " + message);
+                    if (appUpdateSummaryView != null) {
+                        appUpdateSummaryView.setText("检查更新失败: " + message);
+                    }
+                });
+            }
+        });
+    }
+
+    private void registerDownloadReceiverIfNeeded() {
+        if (downloadReceiverRegistered) {
+            return;
+        }
+        downloadReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                handleAppUpdateDownloadComplete(intent);
+            }
+        };
+        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(downloadReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(downloadReceiver, filter);
+        }
+        downloadReceiverRegistered = true;
+    }
+
+    private void downloadAndInstallAppUpdate() {
+        if ((availableUpdateUrl == null) || availableUpdateUrl.isEmpty()) {
+            setStatus("请先检查 APP 更新");
+            return;
+        }
+        if (appUpdateDownloadId >= 0) {
+            setStatus("正在下载更新，请稍候");
+            return;
+        }
+        if (!canInstallPackages()) {
+            pendingAppUpdateDownload = true;
+            appendLog("app update: install unknown apps permission required");
+            setStatus("请允许本应用安装未知应用，返回后将自动开始下载");
+            openInstallPermissionSettings();
+            return;
+        }
+        registerDownloadReceiverIfNeeded();
+        DownloadManager manager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+        if (manager == null) {
+            setStatus("系统下载服务不可用");
+            return;
+        }
+        try {
+            DownloadManager.Request request = new DownloadManager.Request(
+                    Uri.parse(availableUpdateUrl));
+            request.setTitle("WordCard v" + availableUpdateVersion);
+            request.setDescription("正在下载 APP 更新");
+            request.setMimeType("application/vnd.android.package-archive");
+            request.setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS,
+                    "wordcard-" + availableUpdateVersion + ".apk");
+            request.setAllowedOverMetered(true);
+            request.setAllowedOverRoaming(false);
+            appUpdateDownloadId = manager.enqueue(request);
+            appendLog("app update download started id=" + appUpdateDownloadId
+                    + " version=" + availableUpdateVersion
+                    + " size=" + availableUpdateSize);
+            setStatus("正在下载新版本 v" + availableUpdateVersion + "...");
+        } catch (Exception e) {
+            appendLog("app update download start failed: " + e);
+            setStatus("下载更新失败: " + e);
+        }
+    }
+
+    private void handleAppUpdateDownloadComplete(Intent intent) {
+        long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L);
+        if ((id < 0) || (id != appUpdateDownloadId)) {
+            return;
+        }
+        DownloadManager manager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+        if (manager == null) {
+            appUpdateDownloadId = -1;
+            setStatus("系统下载服务不可用");
+            return;
+        }
+        DownloadManager.Query query = new DownloadManager.Query().setFilterById(id);
+        try (Cursor cursor = manager.query(query)) {
+            if ((cursor == null) || !cursor.moveToFirst()) {
+                appUpdateDownloadId = -1;
+                setStatus("更新下载状态不可用");
+                return;
+            }
+            int status = cursor.getInt(
+                    cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+            if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                appUpdateDownloadId = -1;
+                Uri uri = manager.getUriForDownloadedFile(id);
+                appendLog("app update download complete");
+                if (uri == null) {
+                    setStatus("更新文件不存在");
+                    return;
+                }
+                if (!canInstallPackages()) {
+                    pendingInstallUri = uri;
+                    appendLog("app update: install unknown apps permission required");
+                    setStatus("请允许本应用安装未知应用，返回后自动打开安装");
+                    openInstallPermissionSettings();
+                    return;
+                }
+                launchApkInstall(uri);
+            } else {
+                int reason = cursor.getInt(
+                        cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON));
+                appUpdateDownloadId = -1;
+                appendLog("app update download failed status=" + status
+                        + " reason=" + reason);
+                setStatus("更新下载失败: status=" + status + " reason=" + reason);
+            }
+        } catch (Exception e) {
+            appUpdateDownloadId = -1;
+            appendLog("app update download query failed: " + e);
+            setStatus("读取下载结果失败: " + e);
+        }
     }
 
     private static String firstJsonString(JSONObject obj, String... keys) {

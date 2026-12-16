@@ -7,7 +7,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - Build: Android Studio / Gradle 9.1.0 / AGP 9.0.1
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
 
-## 功能（v1.6）
+## 功能（v1.8）
 
 - 扫描并自动连接 `WordCard`，发现自定义服务并订阅 Response / Progress 通知
 - 连接后自动刷新设备状态、屏保配置、固件版本（`GET_FW_VERSION 0x18`）和词书列表，实时显示词数、进度、熟悉数、模式
@@ -33,6 +33,14 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
     WCB v2 包（16×16 中文字形）并自动通过 BLE 下载到当前设备
   - 学习进度、模式等仍保存在手机本地并按设备 BLE 地址区分，不上传云端
   - 支持 HTTP 明文访问（AndroidManifest `usesCleartextTraffic=true`），后续域名启用 HTTPS
+- APP 远程更新（v1.8 新增，复用同一云端地址）：
+  - 「检查 APP 更新」：`GET /api/app/latest` 获取 version_code / version_name / size / sha256 / notes，
+    与当前安装包的 versionCode 比较
+  - 「下载并安装」：使用系统 DownloadManager 从 `download_url` 下载 APK 到应用专属目录，
+    下载完成后调起系统安装界面（`application/vnd.android.package-archive`）
+  - 首次点击下载时若未授权，会跳转系统「安装未知应用」设置页，授权返回后自动开始下载；
+    下载完成若仍未授权，则授权返回后自动打开安装界面
+  - AndroidManifest 增加 `REQUEST_INSTALL_PACKAGES` 权限
 - 设备控制：刷新进度、重置进度、立即进入屏保、配置屏保开关和超时
 - 自定义屏保图片（两种生成方式）：
   - 从相册选择常规图片，自动居中裁剪/缩放为 152×152 单色位图，支持 Floyd–Steinberg
@@ -52,7 +60,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - 高级/调试控制（默认折叠）：读取 Info / Progress 特征、标记/取消熟悉指定词
 - 命令写入改为串行队列 + GATT 忙自动重试，避免在通知回调中紧接着写命令时偶发 `writeCharacteristic=false` 导致上传卡住
 - 日志框支持 Copy log / Clear log，每行带时间戳，日志区独立上下滚动
-- 固件版本号 `APP_VERSION = "1.6"`，`versionCode = 16`
+- 固件版本号 `APP_VERSION = "1.8"`，`versionCode = 18`
 - 修复 OTA 后自动重连：等待旧连接真正断开（设备重启后由 Android 触发 DISCONNECTED）后再延迟重连，避免在旧连接监督超时前关闭/重建 GATT 导致重复连接回调和 `status=8` 超时；自动重连失败时最多重试 3 次，仍失败则提示手动“扫描并连接”
 - 连接期间保持屏幕常亮并请求高优先级连接
 
