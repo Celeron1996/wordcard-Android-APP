@@ -104,7 +104,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.3";
+    private static final String APP_VERSION = "2.4";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -173,7 +173,7 @@ public class MainActivity extends Activity {
     private TextView[] pageDots;
     private TextView deviceTitleView;
     private TextView connectedAddressView;
-    private LinearLayout drawerLayer;
+    private FrameLayout drawerLayer;
     private View drawerScrim;
     private LinearLayout drawerPanel;
     private LinearLayout appUpdateOverlay;
@@ -1232,7 +1232,7 @@ public class MainActivity extends Activity {
     }
 
     private void buildDrawerLayer(FrameLayout rootScreen) {
-        drawerLayer = new LinearLayout(this);
+        drawerLayer = new FrameLayout(this);
         drawerLayer.setVisibility(View.GONE);
         rootScreen.addView(drawerLayer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1241,7 +1241,7 @@ public class MainActivity extends Activity {
         drawerScrim = new View(this);
         drawerScrim.setBackgroundColor(0x99000000);
         drawerScrim.setOnClickListener(v -> closeDrawer());
-        drawerLayer.addView(drawerScrim, new LinearLayout.LayoutParams(
+        drawerLayer.addView(drawerScrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
