@@ -78,9 +78,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -104,7 +107,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.5";
+    private static final String APP_VERSION = "2.6";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -187,10 +190,9 @@ public class MainActivity extends Activity {
     private TextView storageSummaryView;
     private EditText cloudUrlView;
     private TextView cloudSummaryView;
-    private Spinner cloudBookSpinner;
-    private ArrayAdapter<String> cloudBookAdapter;
+    private LinearLayout cloudCategoryContainer;
     private final List<CloudBook> cloudBooks = new ArrayList<>();
-    private final List<String> cloudBookLabels = new ArrayList<>();
+    private final Set<String> expandedCloudCategories = new HashSet<>();
     private boolean cloudBusy;
     private TextView appUpdateSummaryView;
     private boolean appUpdateBusy;
@@ -307,6 +309,7 @@ public class MainActivity extends Activity {
     private static class CloudBook {
         String id;
         String title;
+        String category;
         int wordCount;
         long sizeBytes;
         String downloadUrl;
@@ -993,15 +996,70 @@ public class MainActivity extends Activity {
                     v -> writeCommand(new byte[]{0x18}));
         }
 
-        // Page 1: wordbooks
+        // Page 1: wordbooks (cloud wordbooks by category first, device management below)
         LinearLayout booksPageRoot = createConnectedPage(connectedPager);
         {
-            addPageTitle(booksPageRoot, "词书");
+            LinearLayout cloudHeader = new LinearLayout(this);
+            cloudHeader.setOrientation(LinearLayout.HORIZONTAL);
+            cloudHeader.setGravity(Gravity.CENTER_VERTICAL);
+            booksPageRoot.addView(cloudHeader, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
 
-            LinearLayout card = addCard(booksPageRoot);
-            addCardTitle(card, "设备词书");
+            TextView cloudPageTitle = new TextView(this);
+            cloudPageTitle.setText("云端词书");
+            cloudPageTitle.setTextSize(20);
+            cloudPageTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            cloudPageTitle.setTextColor(COLOR_TEXT);
+            cloudHeader.addView(cloudPageTitle, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            Button cloudRefreshButton = createButton("刷新", BUTTON_SECONDARY,
+                    v -> refreshCloudBooks());
+            cloudRefreshButton.setTextSize(12);
+            cloudRefreshButton.setMinHeight(dp(38));
+            cloudRefreshButton.setMinimumHeight(dp(38));
+            cloudRefreshButton.setPadding(dp(14), dp(6), dp(14), dp(6));
+            cloudHeader.addView(cloudRefreshButton, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            cloudSummaryView = createValueView("正在获取云端词书列表...");
+            cloudSummaryView.setTextSize(12);
+            cloudSummaryView.setTextColor(COLOR_MUTED);
+            LinearLayout.LayoutParams cloudSummaryLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            cloudSummaryLp.topMargin = dp(2);
+            cloudSummaryLp.bottomMargin = dp(8);
+            booksPageRoot.addView(cloudSummaryView, cloudSummaryLp);
+
+            cloudCategoryContainer = new LinearLayout(this);
+            cloudCategoryContainer.setOrientation(LinearLayout.VERTICAL);
+            booksPageRoot.addView(cloudCategoryContainer, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            LinearLayout settingsCard = addCard(booksPageRoot);
+            addCardTitle(settingsCard, "云端设置");
+            cloudUrlView = new EditText(this);
+            styleEditText(cloudUrlView, "云端地址，例如 http://192.168.1.40:8000",
+                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+            LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            urlLp.topMargin = dp(6);
+            settingsCard.addView(cloudUrlView, urlLp);
+            LinearLayout settingsRow = addButtonRow(settingsCard);
+            addRowButton(settingsRow, "保存并刷新云端词书", BUTTON_SECONDARY,
+                    v -> refreshCloudBooks());
+            addHint(settingsCard, "云端无需登录，仅提供词书下载；地址栏可改为局域网 IP、"
+                    + "阿里云 IP 或后续域名。点击词书封面即可下载到设备。");
+
+            LinearLayout deviceCard = addCard(booksPageRoot);
+            addCardTitle(deviceCard, "设备词书");
             bookSummaryView = createValueView("连接后自动获取词书列表");
-            card.addView(bookSummaryView);
+            deviceCard.addView(bookSummaryView);
             storageSummaryView = createValueView("存储空间：未知");
             storageSummaryView.setTextSize(12);
             storageSummaryView.setTextColor(COLOR_MUTED);
@@ -1009,17 +1067,17 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             storageLp.topMargin = dp(2);
-            card.addView(storageSummaryView, storageLp);
-            addHint(card, "所有已下载词书会自动合并参与学习；支持大词书流式上传，"
+            deviceCard.addView(storageSummaryView, storageLp);
+            addHint(deviceCard, "所有已下载词书会自动合并参与学习；支持大词书流式上传，"
                     + "合并上限为 8192 词 / 2048 字形。");
 
-            LinearLayout row1 = addButtonRow(card);
+            LinearLayout row1 = addButtonRow(deviceCard);
             addRowButton(row1, "下载示例词书", BUTTON_SECONDARY,
                     v -> startDemoUpload());
             addRowButton(row1, "导入 JSON", BUTTON_SECONDARY,
                     v -> pickImportFile(true));
 
-            LinearLayout row2 = addButtonRow(card);
+            LinearLayout row2 = addButtonRow(deviceCard);
             addRowButton(row2, "导入 CSV", BUTTON_SECONDARY,
                     v -> pickImportFile(false));
             addRowButton(row2, "刷新词书列表", BUTTON_SECONDARY,
@@ -1032,7 +1090,7 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             bookRowLp.topMargin = dp(6);
-            card.addView(bookRow, bookRowLp);
+            deviceCard.addView(bookRow, bookRowLp);
 
             bookSpinner = new Spinner(this);
             bookAdapter = new ArrayAdapter<>(this,
@@ -1046,46 +1104,9 @@ public class MainActivity extends Activity {
 
             addRowButton(bookRow, "删除所选词书", BUTTON_DANGER,
                     v -> deleteSelectedBook());
-            addHint(card, "JSON 示例：{\"title\":\"词书标题\",\"words\":[{\"word\":\"apple\","
+            addHint(deviceCard, "JSON 示例：{\"title\":\"词书标题\",\"words\":[{\"word\":\"apple\","
                     + "\"phonetic\":\"/ˈæpl/\",\"meaning\":\"n. 苹果\"}]}\n"
                     + "CSV：word,phonetic,meaning（首行可为表头）");
-
-            LinearLayout cloudCard = addCard(booksPageRoot);
-            addCardTitle(cloudCard, "云端词书");
-            cloudSummaryView = createValueView("尚未获取云端词书");
-            cloudSummaryView.setTextSize(12);
-            cloudSummaryView.setTextColor(COLOR_MUTED);
-            cloudCard.addView(cloudSummaryView);
-
-            cloudUrlView = new EditText(this);
-            styleEditText(cloudUrlView, "云端地址，例如 http://192.168.1.40:8000",
-                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-            LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            urlLp.topMargin = dp(6);
-            cloudCard.addView(cloudUrlView, urlLp);
-
-            LinearLayout cloudRow = addButtonRow(cloudCard);
-            addRowButton(cloudRow, "刷新云端词书", BUTTON_SECONDARY,
-                    v -> refreshCloudBooks());
-            addRowButton(cloudRow, "下载到设备", BUTTON_PRIMARY,
-                    v -> downloadSelectedCloudBook());
-
-            cloudBookSpinner = new Spinner(this);
-            cloudBookAdapter = new ArrayAdapter<>(this,
-                    android.R.layout.simple_spinner_item, cloudBookLabels);
-            cloudBookAdapter.setDropDownViewResource(
-                    android.R.layout.simple_spinner_dropdown_item);
-            cloudBookSpinner.setAdapter(cloudBookAdapter);
-            LinearLayout.LayoutParams cloudSpinnerLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            cloudSpinnerLp.topMargin = dp(4);
-            cloudCard.addView(cloudBookSpinner, cloudSpinnerLp);
-
-            addHint(cloudCard, "云端无需登录，仅提供词书下载；地址栏可改为局域网 IP、"
-                    + "阿里云 IP 或后续域名。");
         }
 
         // Page 2: screensaver
@@ -1163,7 +1184,12 @@ public class MainActivity extends Activity {
                     v -> deleteScreenImage());
         }
 
-        connectedPager.setOnPageChangeListener(this::updatePageDots);
+        connectedPager.setOnPageChangeListener(page -> {
+            updatePageDots(page);
+            if ((page == 1) && !cloudBusy && cloudBooks.isEmpty()) {
+                refreshCloudBooks();
+            }
+        });
 
         LinearLayout dotsRow = new LinearLayout(this);
         dotsRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -3989,6 +4015,10 @@ public class MainActivity extends Activity {
             if (book.title.isEmpty()) {
                 book.title = id;
             }
+            book.category = obj.optString("category", "未分类").trim();
+            if (book.category.isEmpty()) {
+                book.category = "未分类";
+            }
             book.wordCount = obj.optInt("word_count", 0);
             book.sizeBytes = obj.optLong("size_bytes", 0L);
             String downloadUrl = obj.optString("download_url", "").trim();
@@ -4002,22 +4032,23 @@ public class MainActivity extends Activity {
     private void applyCloudBooks(List<CloudBook> books) {
         cloudBooks.clear();
         cloudBooks.addAll(books);
-        cloudBookLabels.clear();
-        for (CloudBook book : cloudBooks) {
-            cloudBookLabels.add(book.title + " · " + book.wordCount + " 词 · "
-                    + formatBytes(book.sizeBytes));
-        }
-        if (cloudBookLabels.isEmpty()) {
-            cloudBookLabels.add("云端暂无词书");
-        }
-        cloudBookAdapter.notifyDataSetChanged();
-        if (cloudBookSpinner != null) {
-            cloudBookSpinner.setSelection(0);
+        expandedCloudCategories.clear();
+        if (cloudCategoryContainer != null) {
+            rebuildCloudBookSections();
         }
         if (cloudBooks.isEmpty()) {
-            cloudSummaryView.setText("云端暂无词书");
+            if (cloudSummaryView != null) {
+                cloudSummaryView.setText("云端暂无词书，点击右上角刷新重试");
+            }
         } else {
-            cloudSummaryView.setText("云端共 " + cloudBooks.size() + " 本词书");
+            Set<String> categories = new HashSet<>();
+            for (CloudBook book : cloudBooks) {
+                categories.add(book.category);
+            }
+            if (cloudSummaryView != null) {
+                cloudSummaryView.setText("共 " + cloudBooks.size() + " 本词书 · "
+                        + categories.size() + " 个分类 · 点击词书封面下载到设备");
+            }
         }
         StringBuilder detail = new StringBuilder();
         for (CloudBook book : cloudBooks) {
@@ -4028,6 +4059,166 @@ public class MainActivity extends Activity {
         }
         appendLog("cloud books: " + (detail.length() == 0 ? "empty" : detail.toString()));
         setStatus("云端词书列表已更新");
+    }
+
+    private void rebuildCloudBookSections() {
+        if (cloudCategoryContainer == null) {
+            return;
+        }
+        cloudCategoryContainer.removeAllViews();
+        if (cloudBooks.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("暂无云端词书，请检查云端地址后点击右上角「刷新」");
+            empty.setTextSize(13);
+            empty.setTextColor(COLOR_MUTED);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(12), dp(36), dp(12), dp(36));
+            cloudCategoryContainer.addView(empty, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+        Map<String, List<CloudBook>> grouped = new LinkedHashMap<>();
+        for (CloudBook book : cloudBooks) {
+            List<CloudBook> list = grouped.get(book.category);
+            if (list == null) {
+                list = new ArrayList<>();
+                grouped.put(book.category, list);
+            }
+            list.add(book);
+        }
+        int colorIndex = 0;
+        for (Map.Entry<String, List<CloudBook>> entry : grouped.entrySet()) {
+            createCloudCategorySection(entry.getKey(), entry.getValue(), colorIndex++);
+        }
+    }
+
+    private void createCloudCategorySection(String category, List<CloudBook> books,
+                                            int colorIndex) {
+        LinearLayout section = addCard(cloudCategoryContainer);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        section.addView(header, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView title = new TextView(this);
+        title.setText(category);
+        title.setTextSize(18);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(COLOR_TEXT);
+        header.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView count = new TextView(this);
+        count.setText(books.size() + " 本");
+        count.setTextSize(11);
+        count.setTextColor(COLOR_MUTED);
+        header.addView(count);
+
+        boolean expanded = expandedCloudCategories.contains(category);
+        int limit = expanded ? books.size() : Math.min(6, books.size());
+        for (int i = 0; i < limit; i += 3) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowLp.topMargin = dp(10);
+            section.addView(row, rowLp);
+            for (int j = 0; j < 3; j++) {
+                LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                cellLp.leftMargin = dp(4);
+                cellLp.rightMargin = dp(4);
+                int index = i + j;
+                if (index < limit) {
+                    row.addView(createCloudBookCell(books.get(index), colorIndex), cellLp);
+                } else {
+                    View spacer = new View(this);
+                    row.addView(spacer, cellLp);
+                }
+            }
+        }
+
+        if (books.size() > 6) {
+            Button toggle = createButton(expanded ? "收起" : "查看全部",
+                    BUTTON_SECONDARY, v -> {
+                        if (expandedCloudCategories.contains(category)) {
+                            expandedCloudCategories.remove(category);
+                        } else {
+                            expandedCloudCategories.add(category);
+                        }
+                        rebuildCloudBookSections();
+                    });
+            LinearLayout.LayoutParams toggleLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            toggleLp.topMargin = dp(12);
+            section.addView(toggle, toggleLp);
+        }
+    }
+
+    private LinearLayout createCloudBookCell(CloudBook book, int colorIndex) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setClickable(true);
+        cell.setOnClickListener(v -> downloadCloudBookToDevice(book));
+
+        TextView cover = new TextView(this);
+        cover.setText(book.title);
+        cover.setTextSize(13);
+        cover.setTypeface(Typeface.DEFAULT_BOLD);
+        cover.setTextColor(Color.WHITE);
+        cover.setGravity(Gravity.CENTER);
+        cover.setMaxLines(3);
+        cover.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        cover.setPadding(dp(8), dp(8), dp(8), dp(8));
+        cover.setBackground(bookCoverBackground(colorIndex));
+        cell.addView(cover, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(132)));
+
+        TextView title = new TextView(this);
+        title.setText(book.title);
+        title.setTextSize(12);
+        title.setTextColor(COLOR_TEXT);
+        title.setMaxLines(1);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.topMargin = dp(6);
+        cell.addView(title, titleLp);
+
+        TextView words = new TextView(this);
+        words.setText(book.wordCount + " 词");
+        words.setTextSize(10);
+        words.setTextColor(COLOR_MUTED);
+        cell.addView(words);
+        return cell;
+    }
+
+    private GradientDrawable bookCoverBackground(int colorIndex) {
+        int[] palette = {
+                0xFF2563EB, 0xFF0F766E, 0xFF7C3AED, 0xFFDC2626,
+                0xFFEA580C, 0xFF0891B2, 0xFF4F46E5, 0xFFBE185D
+        };
+        int base = palette[Math.floorMod(colorIndex, palette.length)];
+        int light = blendColor(base, Color.WHITE, 0.28f);
+        int dark = blendColor(base, Color.BLACK, 0.22f);
+        GradientDrawable drawable = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, new int[]{light, dark});
+        drawable.setCornerRadius(dp(10));
+        return drawable;
+    }
+
+    private static int blendColor(int color, int target, float ratio) {
+        int r = Math.round(Color.red(color) + (Color.red(target) - Color.red(color)) * ratio);
+        int g = Math.round(Color.green(color) + (Color.green(target) - Color.green(color)) * ratio);
+        int b = Math.round(Color.blue(color) + (Color.blue(target) - Color.blue(color)) * ratio);
+        return Color.rgb(r, g, b);
     }
 
     private void refreshCloudBooks() {
@@ -4041,6 +4232,9 @@ public class MainActivity extends Activity {
         }
         cloudBusy = true;
         setStatus("正在获取云端词书列表...");
+        if (cloudSummaryView != null) {
+            cloudSummaryView.setText("正在获取云端词书列表...");
+        }
         appendLog("cloud list: GET " + base + "/api/books");
         cloudExecutor.execute(() -> {
             try {
@@ -4067,12 +4261,15 @@ public class MainActivity extends Activity {
                     if (cloudSummaryView != null) {
                         cloudSummaryView.setText("云端获取失败: " + message);
                     }
+                    if (cloudCategoryContainer != null) {
+                        cloudCategoryContainer.removeAllViews();
+                    }
                 });
             }
         });
     }
 
-    private void downloadSelectedCloudBook() {
+    private void downloadCloudBookToDevice(CloudBook selected) {
         if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
             setStatus("请先连接设备");
             return;
@@ -4081,16 +4278,6 @@ public class MainActivity extends Activity {
             setStatus("正在传输中，请稍候");
             return;
         }
-        if (cloudBooks.isEmpty()) {
-            setStatus("请先刷新云端词书列表");
-            return;
-        }
-        int position = cloudBookSpinner.getSelectedItemPosition();
-        if ((position < 0) || (position >= cloudBooks.size())) {
-            setStatus("请选择要下载的云端词书");
-            return;
-        }
-        final CloudBook selected = cloudBooks.get(position);
         final String base = getCloudBaseUrl();
         if (base == null) {
             return;
