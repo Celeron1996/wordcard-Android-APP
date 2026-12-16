@@ -109,7 +109,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.8";
+    private static final String APP_VERSION = "2.9";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -157,6 +157,13 @@ public class MainActivity extends Activity {
     private static final int MAX_WORD_BYTES = 63;
     private static final int MAX_PHONETIC_BYTES = 63;
     private static final int MAX_MEANING_BYTES = 255;
+    private static final int MAX_BOOK_UID_BYTES = 63;
+    private static final int MAX_BOOK_IMAGE_URL_BYTES = 255;
+    private static final String DEFAULT_BOOK_IMAGE_URL = "/covers/default.jpg";
+    private static final int BOOK_META_UID = 1;
+    private static final int BOOK_META_IMAGE_URL = 2;
+    private static final int COVER_MAX_BYTES = 1024 * 1024;
+    private static final int COVER_CACHE_LIMIT = 64;
 
     private static final int MEDIA_WIDTH = 152;
     private static final int MEDIA_HEIGHT = 152;
@@ -167,6 +174,11 @@ public class MainActivity extends Activity {
     private int activeBleKind = BLE_ACTION_NONE;
     private final Runnable bleActionTimeout = this::onBleActionTimeout;
     private final ExecutorService cloudExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService coverExecutor = Executors.newFixedThreadPool(3);
+    private final Map<String, Bitmap> coverCache = new HashMap<>();
+    private final Set<String> coverFailed = new HashSet<>();
+    private final Set<String> coverLoading = new HashSet<>();
+    private final Map<String, List<CoverTarget>> coverWaiters = new HashMap<>();
     private final ArrayDeque<BluetoothGattCharacteristic> descriptorQueue = new ArrayDeque<>();
     private final ArrayDeque<byte[]> commandQueue = new ArrayDeque<>();
     private boolean commandWriteInFlight;
@@ -200,7 +212,8 @@ public class MainActivity extends Activity {
     private LoadingButton resetProgressButton;
     private LoadingButton otaUpgradeButton;
     private LoadingButton readFwButton;
-    private LoadingButton cloudRefreshButton;
+    private PullRefreshLayout cloudPullRefresh;
+    private volatile boolean deviceScreensaverActive;
     private LoadingButton refreshBooksButton;
     private LoadingButton importBookButton;
     private LoadingButton setScreensaverButton;
@@ -264,6 +277,13 @@ public class MainActivity extends Activity {
     private final List<Integer> bookIds = new ArrayList<>();
     private final Map<Integer, Integer> bookCounts = new HashMap<>();
     private final Map<Integer, String> bookTitles = new HashMap<>();
+    private final Map<Integer, String> bookUids = new HashMap<>();
+    private final Map<Integer, String> bookImageUrls = new HashMap<>();
+    private int metaSlot = -1;
+    private int metaField = 0;
+    private int metaOffset;
+    private int metaTotal;
+    private ByteArrayOutputStream metaBytes;
     private volatile boolean bookListLoaded;
     private volatile boolean listFetchActive;
     private final List<Integer> pageBookIds = new ArrayList<>();
@@ -344,6 +364,8 @@ public class MainActivity extends Activity {
 
     private static class ImportedBook {
         String title;
+        String uid;
+        String imageUrl;
         final List<String[]> words = new ArrayList<>();
     }
 
@@ -355,11 +377,18 @@ public class MainActivity extends Activity {
 
     private static class CloudBook {
         String id;
+        String uid;
         String title;
         String category;
+        String imageUrl;
         int wordCount;
         long sizeBytes;
         String downloadUrl;
+    }
+
+    private static class CoverTarget {
+        ImageView image;
+        TextView fallback;
     }
 
     private static class AppUpdateInfo {
@@ -750,6 +779,7 @@ public class MainActivity extends Activity {
             downloadReceiverRegistered = false;
         }
         cloudExecutor.shutdownNow();
+        coverExecutor.shutdownNow();
         handler.removeCallbacksAndMessages(null);
         stopScan();
         closeGatt();
@@ -1050,8 +1080,8 @@ public class MainActivity extends Activity {
                     BUTTON_SECONDARY, v -> readFirmwareVersion());
         }
 
-        // Page 1: cloud wordbooks by category
-        LinearLayout booksPageRoot = createConnectedPage(connectedPager);
+        // Page 1: cloud wordbooks by category (pull down to refresh)
+        LinearLayout booksPageRoot = createRefreshableConnectedPage(connectedPager);
         {
             LinearLayout cloudHeader = new LinearLayout(this);
             cloudHeader.setOrientation(LinearLayout.HORIZONTAL);
@@ -1074,19 +1104,7 @@ public class MainActivity extends Activity {
             deviceBooksButton.setMinHeight(dp(38));
             deviceBooksButton.setMinimumHeight(dp(38));
             deviceBooksButton.setPadding(dp(12), dp(6), dp(12), dp(6));
-            LinearLayout.LayoutParams deviceBooksLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            deviceBooksLp.rightMargin = dp(6);
-            cloudHeader.addView(deviceBooksButton, deviceBooksLp);
-
-            cloudRefreshButton = createButton("刷新", BUTTON_SECONDARY,
-                    v -> refreshCloudBooks());
-            cloudRefreshButton.setTextSize(12);
-            cloudRefreshButton.setMinHeight(dp(38));
-            cloudRefreshButton.setMinimumHeight(dp(38));
-            cloudRefreshButton.setPadding(dp(14), dp(6), dp(14), dp(6));
-            cloudHeader.addView(cloudRefreshButton, new LinearLayout.LayoutParams(
+            cloudHeader.addView(deviceBooksButton, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1153,6 +1171,7 @@ public class MainActivity extends Activity {
             screenPreviewView.setBackground(roundedBackground(COLOR_SURFACE, 12f, COLOR_BORDER));
             screenPreviewView.setPadding(dp(8), dp(8), dp(8), dp(8));
             screenPreviewView.setClipToOutline(true);
+            screenPreviewView.setVisibility(View.GONE);
             LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(
                     dp(172), dp(172));
             previewParams.gravity = Gravity.CENTER_HORIZONTAL;
@@ -1229,6 +1248,25 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         pager.addView(scroll);
+        return root;
+    }
+
+    private LinearLayout createRefreshableConnectedPage(SwipePager pager) {
+        cloudPullRefresh = new PullRefreshLayout(this);
+        cloudPullRefresh.setOnRefreshListener(this::refreshCloudBooks);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(12), dp(16), dp(18));
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        cloudPullRefresh.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        cloudPullRefresh.setScrollView(scroll);
+        pager.addView(cloudPullRefresh);
         return root;
     }
 
@@ -1645,6 +1683,7 @@ public class MainActivity extends Activity {
         }
         deviceBookEditMode = false;
         deviceBookSelectedIds.clear();
+        coverFailed.clear();
         updateDeviceBooksEditUi();
         deviceBooksOverlay.setVisibility(View.VISIBLE);
         rebuildDeviceBookCards();
@@ -1742,24 +1781,11 @@ public class MainActivity extends Activity {
         });
         addPressScale(cell);
 
-        FrameLayout coverBox = new FrameLayout(this);
+        int colorSeed = Math.floorMod(id * 31 + title.hashCode(), 8);
+        FrameLayout coverBox = createBookCoverView(title, colorSeed,
+                bookImageUrls.get(id));
         cell.addView(coverBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(132)));
-
-        TextView cover = new TextView(this);
-        cover.setText(title);
-        cover.setTextSize(13);
-        cover.setTypeface(Typeface.DEFAULT_BOLD);
-        cover.setTextColor(Color.WHITE);
-        cover.setGravity(Gravity.CENTER);
-        cover.setMaxLines(3);
-        cover.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        cover.setPadding(dp(8), dp(8), dp(8), dp(8));
-        int colorSeed = Math.floorMod(id * 31 + title.hashCode(), 8);
-        cover.setBackground(bookCoverBackground(colorSeed));
-        coverBox.addView(cover, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
 
         CheckBox checkBox = new CheckBox(this);
         checkBox.setChecked(deviceBookSelectedIds.contains(id));
@@ -2412,6 +2438,7 @@ public class MainActivity extends Activity {
             connectedPager.setCurrentPage(0, false);
         }
         updatePageDots(0);
+        updateEnterScreensaverButtonState();
         finishBleAction(BLE_ACTION_CONNECT);
     }
 
@@ -2484,6 +2511,8 @@ public class MainActivity extends Activity {
         connectRefreshStep = 0;
         clearTitleFetch();
         bookTitles.clear();
+        bookUids.clear();
+        bookImageUrls.clear();
         bookCounts.clear();
         bookIds.clear();
         runOnUiThread(() -> {
@@ -2493,6 +2522,8 @@ public class MainActivity extends Activity {
                     foundConnectButton.setEnabled(true);
                 }
             }
+            deviceScreensaverActive = false;
+            updateEnterScreensaverButtonState();
             if (bookSummaryView != null) {
                 bookSummaryView.setText("连接后自动获取词书列表");
             }
@@ -2523,6 +2554,11 @@ public class MainActivity extends Activity {
         titleTotal = 0;
         titleOffset = 0;
         titleBytes = null;
+        metaSlot = -1;
+        metaField = 0;
+        metaOffset = 0;
+        metaTotal = 0;
+        metaBytes = null;
     }
 
     private void readCharacteristic(BluetoothGattCharacteristic ch,
@@ -2821,6 +2857,18 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void setDeviceScreensaverActive(boolean active) {
+        deviceScreensaverActive = active;
+        runOnUiThread(this::updateEnterScreensaverButtonState);
+    }
+
+    private void updateEnterScreensaverButtonState() {
+        if (enterScreensaverButton == null) {
+            return;
+        }
+        enterScreensaverButton.setEnabled(!deviceScreensaverActive);
+    }
+
     private static String modeName(int mode) {
         return (mode == 0) ? "背单词" : "刷词";
     }
@@ -2958,6 +3006,7 @@ public class MainActivity extends Activity {
 
     private void updateProgressSummary(int count, int index, int mode, int familiar, int status) {
         persistDeviceProgress(count, index, mode, familiar, status);
+        setDeviceScreensaverActive((status & 0x01) != 0);
         int shown = (count <= 0) ? 0 : Math.min(index + 1, count);
         StringBuilder builder = new StringBuilder();
         builder.append("词书 ").append(count).append(" 词 · 当前 ")
@@ -3403,7 +3452,15 @@ public class MainActivity extends Activity {
     }
 
     private void updateScreenPreview() {
-        if ((pendingScreenSource == null) || (screenPreviewView == null)) {
+        if (screenPreviewView == null) {
+            return;
+        }
+        if (pendingScreenSource == null) {
+            pendingScreenBytes = null;
+            runOnUiThread(() -> {
+                screenPreviewView.setImageDrawable(null);
+                screenPreviewView.setVisibility(View.GONE);
+            });
             return;
         }
         boolean dither = (screenDitherView == null) || screenDitherView.isChecked();
@@ -3412,7 +3469,10 @@ public class MainActivity extends Activity {
         Bitmap preview = Bitmap.createScaledBitmap(mono,
                 MEDIA_WIDTH * 2, MEDIA_HEIGHT * 2, false);
         mono.recycle();
-        runOnUiThread(() -> screenPreviewView.setImageBitmap(preview));
+        runOnUiThread(() -> {
+            screenPreviewView.setImageBitmap(preview);
+            screenPreviewView.setVisibility(View.VISIBLE);
+        });
     }
 
     private Bitmap makeMonochromeBitmap(Bitmap source, boolean dither) {
@@ -3493,8 +3553,10 @@ public class MainActivity extends Activity {
         return packed;
     }
 
-    private void startBookUpload(String title, List<String[]> words,
-                                 LoadingButton actionButton) {
+    private void startBookUpload(ImportedBook book, LoadingButton actionButton) {
+        if (book == null) {
+            return;
+        }
         if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
             setStatus("Not connected");
             return;
@@ -3505,7 +3567,7 @@ public class MainActivity extends Activity {
         }
         byte[] data;
         try {
-            data = buildBookPackage(title, words);
+            data = buildBookPackage(book.title, book.words, book.uid, book.imageUrl);
         } catch (Exception e) {
             String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
             appendLog("build package failed: " + message);
@@ -3516,8 +3578,8 @@ public class MainActivity extends Activity {
             return;
         }
         pendingUpload = new PendingUpload();
-        pendingUpload.title = title;
-        pendingUpload.wordCount = words.size();
+        pendingUpload.title = book.title;
+        pendingUpload.wordCount = book.words.size();
         pendingUpload.data = data;
         appendLog("checking storage: package=" + data.length + " bytes");
         setStatus("正在检查存储空间...");
@@ -3692,6 +3754,9 @@ public class MainActivity extends Activity {
         if (command == 0x86) {
             appendLog("enter screensaver status=" + status);
             setStatus(status == 0 ? "已进入屏保" : "屏保命令失败");
+            if (status == 0) {
+                setDeviceScreensaverActive(true);
+            }
             finishBleAction(BLE_ACTION_ENTER_SCREENSAVER);
             return;
         }
@@ -3782,6 +3847,11 @@ public class MainActivity extends Activity {
 
         if (command == 0x96) {
             handleTitleResponse(value);
+            return;
+        }
+
+        if (command == 0x99) {
+            handleMetaResponse(value);
             return;
         }
 
@@ -3897,6 +3967,10 @@ public class MainActivity extends Activity {
             setStatus(status == 0 ? "已恢复默认屏保" : "删除屏保图片失败");
             finishBleAction(BLE_ACTION_DELETE_SCREENSAVER);
             if (status == 0) {
+                runOnUiThread(() -> {
+                    pendingScreenSource = null;
+                    updateScreenPreview();
+                });
                 handler.postDelayed(() -> {
                     if (gatt != null) {
                         requestStorageInfo(false);
@@ -3999,6 +4073,8 @@ public class MainActivity extends Activity {
         bookCounts.clear();
         bookCounts.putAll(pageBookCounts);
         bookTitles.clear();
+        bookUids.clear();
+        bookImageUrls.clear();
         StringBuilder summary = new StringBuilder();
         int totalWords = 0;
         for (int id : bookIds) {
@@ -4029,7 +4105,7 @@ public class MainActivity extends Activity {
         clearTitleFetch();
         titleQueue.addAll(bookIds);
         requestNextTitle();
-        if (titleQueue.isEmpty() && (titleSlot < 0)) {
+        if (titleQueue.isEmpty() && (titleSlot < 0) && (metaSlot < 0)) {
             finishBleAction(BLE_ACTION_BOOK_REFRESH);
         }
     }
@@ -4110,9 +4186,109 @@ public class MainActivity extends Activity {
                     + (title.isEmpty() ? "(无标题)" : title));
             runOnUiThread(this::rebuildDeviceBookCards);
             rearmBleActionTimeout(BLE_ACTION_BOOK_REFRESH, 10000L);
+            requestBookMeta(slot, BOOK_META_UID);
+            return;
         }
         requestNextTitle();
-        if (titleQueue.isEmpty() && (titleSlot < 0)) {
+        if (titleQueue.isEmpty() && (titleSlot < 0) && (metaSlot < 0)) {
+            finishBleAction(BLE_ACTION_BOOK_REFRESH);
+        }
+    }
+
+    private void requestBookMeta(int id, int field) {
+        if ((gatt == null) || (cmdChar == null)) {
+            return;
+        }
+        metaSlot = id;
+        metaField = field;
+        metaOffset = 0;
+        metaTotal = 0;
+        metaBytes = new ByteArrayOutputStream();
+        final int offset = 0;
+        handler.post(() -> {
+            if ((gatt != null) && (metaSlot == id) && (metaField == field) &&
+                    (metaOffset == offset)) {
+                writeCommand(new byte[]{0x19,
+                        (byte) (id & 0xFF),
+                        (byte) ((id >> 8) & 0xFF),
+                        (byte) field,
+                        (byte) (offset & 0xFF),
+                        (byte) ((offset >> 8) & 0xFF)});
+            }
+        });
+    }
+
+    private void handleMetaResponse(byte[] value) {
+        if (metaSlot < 0) {
+            return;
+        }
+        if ((value.length < 6) || ((value[1] & 0xFF) != 0)) {
+            finishBookMetaField("");
+            return;
+        }
+        int total = readU16(value, 2);
+        int offset = readU16(value, 4);
+        int chunkLen = value.length - 6;
+        if (offset != metaOffset) {
+            finishBookMetaField("");
+            return;
+        }
+        metaTotal = total;
+        if ((chunkLen > 0) && (metaBytes != null)) {
+            metaBytes.write(value, 6, chunkLen);
+        }
+        metaOffset += Math.max(0, chunkLen);
+        if ((metaOffset >= metaTotal) || (chunkLen <= 0)) {
+            String text = (metaBytes == null) ? ""
+                    : new String(metaBytes.toByteArray(), StandardCharsets.UTF_8).trim();
+            finishBookMetaField(text);
+        } else {
+            final int id = metaSlot;
+            final int field = metaField;
+            final int nextOffset = metaOffset;
+            handler.post(() -> {
+                if ((gatt != null) && (metaSlot == id) && (metaField == field) &&
+                        (metaOffset == nextOffset)) {
+                    writeCommand(new byte[]{0x19,
+                            (byte) (id & 0xFF),
+                            (byte) ((id >> 8) & 0xFF),
+                            (byte) field,
+                            (byte) (nextOffset & 0xFF),
+                            (byte) ((nextOffset >> 8) & 0xFF)});
+                }
+            });
+        }
+    }
+
+    private void finishBookMetaField(String text) {
+        int slot = metaSlot;
+        int field = metaField;
+        if (slot < 0) {
+            return;
+        }
+        rearmBleActionTimeout(BLE_ACTION_BOOK_REFRESH, 10000L);
+        metaOffset = 0;
+        metaTotal = 0;
+        metaBytes = null;
+        if (field == BOOK_META_UID) {
+            if (!text.isEmpty()) {
+                bookUids.put(slot, text);
+            }
+            appendLog("book uid id " + slot + ": "
+                    + (text.isEmpty() ? "(无)" : text));
+            requestBookMeta(slot, BOOK_META_IMAGE_URL);
+            return;
+        }
+        if (!text.isEmpty()) {
+            bookImageUrls.put(slot, text);
+        }
+        appendLog("book cover id " + slot + ": "
+                + (text.isEmpty() ? "(无)" : text));
+        metaSlot = -1;
+        metaField = 0;
+        runOnUiThread(this::rebuildDeviceBookCards);
+        requestNextTitle();
+        if (titleQueue.isEmpty() && (titleSlot < 0) && (metaSlot < 0)) {
             finishBleAction(BLE_ACTION_BOOK_REFRESH);
         }
     }
@@ -4182,7 +4358,29 @@ public class MainActivity extends Activity {
         }
     }
 
-    private byte[] buildBookPackage(String title, List<String[]> words) {
+    private static String randomBookUid() {
+        return "local-" + UUID.randomUUID().toString().replace("-", "");
+    }
+
+    private static String normalizeBookUid(String value) {
+        String uid = (value == null) ? "" : value.replace("\u0000", "").trim();
+        uid = truncateUtf8(uid, MAX_BOOK_UID_BYTES);
+        if (uid.isEmpty()) {
+            uid = randomBookUid();
+        }
+        return uid;
+    }
+
+    private static String normalizeBookImageUrl(String value) {
+        String url = (value == null) ? "" : value.replace("\u0000", "").trim();
+        if (url.isEmpty()) {
+            url = DEFAULT_BOOK_IMAGE_URL;
+        }
+        return truncateUtf8(url, MAX_BOOK_IMAGE_URL_BYTES);
+    }
+
+    private byte[] buildBookPackage(String title, List<String[]> words,
+                                    String uid, String imageUrl) {
         if (words == null || words.isEmpty()) {
             throw new IllegalArgumentException("没有词条");
         }
@@ -4194,6 +4392,8 @@ public class MainActivity extends Activity {
                     + " 超过固件当前总词数上限 " + MAX_TOTAL_WORDS);
         }
         String bookTitle = truncateUtf8((title == null) ? "" : title.trim(), 48);
+        String bookUid = normalizeBookUid(uid);
+        String bookImageUrl = normalizeBookImageUrl(imageUrl);
 
         List<String[]> normalized = new ArrayList<>(words.size());
         TreeSet<Integer> codepoints = new TreeSet<>();
@@ -4231,11 +4431,13 @@ public class MainActivity extends Activity {
         out.write('C');
         out.write('B');
         out.write('1');
-        writeU16(out, 2); /* version 2: includes title string after header */
+        writeU16(out, 3); /* version 3: title + uid + image_url after header */
         writeU16(out, normalized.size());
         writeU16(out, codepoints.size());
         writeU16(out, 0);
         writeUtf8(out, bookTitle);
+        writeUtf8(out, bookUid);
+        writeUtf8(out, bookImageUrl);
 
         for (String[] word : normalized) {
             writeUtf8(out, word[0]);
@@ -4254,7 +4456,8 @@ public class MainActivity extends Activity {
         }
 
         byte[] data = out.toByteArray();
-        appendLog("package: title=" + bookTitle + " words=" + normalized.size()
+        appendLog("package: title=" + bookTitle + " uid=" + bookUid
+                + " cover=" + bookImageUrl + " words=" + normalized.size()
                 + " glyphs=" + codepoints.size() + " bytes=" + data.length);
         return data;
     }
@@ -4427,8 +4630,9 @@ public class MainActivity extends Activity {
                     ? parseJsonBook(text, fallbackTitle)
                     : parseCsvBook(text, fallbackTitle);
             appendLog("import " + (requestCode == REQ_PICK_JSON ? "JSON" : "CSV")
-                    + ": title=" + book.title + " words=" + book.words.size());
-            startBookUpload(book.title, book.words, importBookButton);
+                    + ": title=" + book.title + " uid=" + book.uid
+                    + " words=" + book.words.size());
+            startBookUpload(book, importBookButton);
         } catch (Exception e) {
             String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
             appendLog("import failed: " + message);
@@ -4602,6 +4806,7 @@ public class MainActivity extends Activity {
             }
             CloudBook book = new CloudBook();
             book.id = id;
+            book.uid = obj.optString("uid", "").trim();
             book.title = obj.optString("title", id).trim();
             if (book.title.isEmpty()) {
                 book.title = id;
@@ -4610,6 +4815,7 @@ public class MainActivity extends Activity {
             if (book.category.isEmpty()) {
                 book.category = "未分类";
             }
+            book.imageUrl = obj.optString("image_url", "").trim();
             book.wordCount = obj.optInt("word_count", 0);
             book.sizeBytes = obj.optLong("size_bytes", 0L);
             String downloadUrl = obj.optString("download_url", "").trim();
@@ -4621,9 +4827,10 @@ public class MainActivity extends Activity {
     }
 
     private void applyCloudBooks(List<CloudBook> books) {
-        if (cloudRefreshButton != null) {
-            cloudRefreshButton.setLoading(false);
+        if (cloudPullRefresh != null) {
+            cloudPullRefresh.setRefreshing(false);
         }
+        coverFailed.clear();
         cloudBooks.clear();
         cloudBooks.addAll(books);
         expandedCloudCategories.clear();
@@ -4632,7 +4839,7 @@ public class MainActivity extends Activity {
         }
         if (cloudBooks.isEmpty()) {
             if (cloudSummaryView != null) {
-                cloudSummaryView.setText("云端暂无词书，点击右上角刷新重试");
+                cloudSummaryView.setText("云端暂无词书，下拉页面刷新重试");
             }
         } else {
             Set<String> categories = new HashSet<>();
@@ -4641,7 +4848,7 @@ public class MainActivity extends Activity {
             }
             if (cloudSummaryView != null) {
                 cloudSummaryView.setText("共 " + cloudBooks.size() + " 本词书 · "
-                        + categories.size() + " 个分类 · 点击词书封面下载到设备");
+                        + categories.size() + " 个分类 · 下拉顶部刷新 · 点击封面下载到设备");
             }
         }
         StringBuilder detail = new StringBuilder();
@@ -4662,7 +4869,7 @@ public class MainActivity extends Activity {
         cloudCategoryContainer.removeAllViews();
         if (cloudBooks.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("暂无云端词书，请检查云端地址后点击右上角「刷新」");
+            empty.setText("暂无云端词书，请检查云端地址后在页面顶部下拉刷新");
             empty.setTextSize(13);
             empty.setTextColor(COLOR_MUTED);
             empty.setGravity(Gravity.CENTER);
@@ -4762,16 +4969,8 @@ public class MainActivity extends Activity {
         cell.setOnClickListener(v -> downloadCloudBookToDevice(book));
         addPressScale(cell);
 
-        TextView cover = new TextView(this);
-        cover.setText(book.title);
-        cover.setTextSize(13);
-        cover.setTypeface(Typeface.DEFAULT_BOLD);
-        cover.setTextColor(Color.WHITE);
-        cover.setGravity(Gravity.CENTER);
-        cover.setMaxLines(3);
-        cover.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        cover.setPadding(dp(8), dp(8), dp(8), dp(8));
-        cover.setBackground(bookCoverBackground(colorIndex));
+        FrameLayout cover = createBookCoverView(book.title, colorIndex,
+                book.imageUrl);
         cell.addView(cover, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(132)));
 
@@ -4809,6 +5008,144 @@ public class MainActivity extends Activity {
         return drawable;
     }
 
+    private FrameLayout createBookCoverView(String title, int colorIndex,
+                                            String imageUrl) {
+        FrameLayout box = new FrameLayout(this);
+        box.setBackground(bookCoverBackground(colorIndex));
+        box.setClipToOutline(true);
+
+        TextView fallback = new TextView(this);
+        fallback.setText(title);
+        fallback.setTextSize(13);
+        fallback.setTypeface(Typeface.DEFAULT_BOLD);
+        fallback.setTextColor(Color.WHITE);
+        fallback.setGravity(Gravity.CENTER);
+        fallback.setMaxLines(3);
+        fallback.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        fallback.setPadding(dp(8), dp(8), dp(8), dp(8));
+        box.addView(fallback, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setVisibility(View.GONE);
+        box.addView(image, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        loadBookCover(image, fallback, imageUrl);
+        return box;
+    }
+
+    private String getCoverBaseUrl() {
+        String url = (cloudUrlView == null) ? ""
+                : cloudUrlView.getText().toString().trim();
+        if (url.isEmpty()) {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            url = prefs.getString(PREF_CLOUD_BASE_URL, DEFAULT_CLOUD_BASE_URL);
+        }
+        while (url.endsWith("/")) {
+            url = url.substring(0, url.length() - 1);
+        }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            return null;
+        }
+        return url;
+    }
+
+    private String resolveBookCoverUrl(String imageUrl) {
+        String url = (imageUrl == null) ? "" : imageUrl.trim();
+        if (url.isEmpty()) {
+            return "";
+        }
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+            return url;
+        }
+        String base = getCoverBaseUrl();
+        if (base == null) {
+            return "";
+        }
+        return base + (url.startsWith("/") ? url : ("/" + url));
+    }
+
+    private void showCoverFallback(ImageView image, TextView fallback) {
+        image.setVisibility(View.GONE);
+        image.setImageDrawable(null);
+        fallback.setVisibility(View.VISIBLE);
+    }
+
+    private void loadBookCover(ImageView image, TextView fallback,
+                               String imageUrl) {
+        final String resolved = resolveBookCoverUrl(imageUrl);
+        if (resolved.isEmpty()) {
+            showCoverFallback(image, fallback);
+            return;
+        }
+        Bitmap cached = coverCache.get(resolved);
+        if (cached != null) {
+            image.setImageBitmap(cached);
+            image.setVisibility(View.VISIBLE);
+            fallback.setVisibility(View.INVISIBLE);
+            return;
+        }
+        showCoverFallback(image, fallback);
+        if (coverFailed.contains(resolved)) {
+            return;
+        }
+        CoverTarget target = new CoverTarget();
+        target.image = image;
+        target.fallback = fallback;
+        List<CoverTarget> waiters = coverWaiters.get(resolved);
+        if (waiters != null) {
+            waiters.add(target);
+            return;
+        }
+        waiters = new ArrayList<>();
+        waiters.add(target);
+        coverWaiters.put(resolved, waiters);
+        coverLoading.add(resolved);
+        coverExecutor.execute(() -> {
+            try {
+                byte[] bytes = httpGetBytes(resolved, COVER_MAX_BYTES);
+                final Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                if (bitmap == null) {
+                    throw new IllegalArgumentException("无法解码封面图片");
+                }
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    if (coverCache.size() >= COVER_CACHE_LIMIT) {
+                        coverCache.clear();
+                    }
+                    coverCache.put(resolved, bitmap);
+                    coverLoading.remove(resolved);
+                    coverFailed.remove(resolved);
+                    List<CoverTarget> targets = coverWaiters.remove(resolved);
+                    if (targets != null) {
+                        for (CoverTarget item : targets) {
+                            item.image.setImageBitmap(bitmap);
+                            item.image.setVisibility(View.VISIBLE);
+                            item.fallback.setVisibility(View.INVISIBLE);
+                        }
+                    }
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    coverLoading.remove(resolved);
+                    coverFailed.add(resolved);
+                    List<CoverTarget> targets = coverWaiters.remove(resolved);
+                    if (targets != null) {
+                        for (CoverTarget item : targets) {
+                            showCoverFallback(item.image, item.fallback);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     private static int blendColor(int color, int target, float ratio) {
         int r = Math.round(Color.red(color) + (Color.red(target) - Color.red(color)) * ratio);
         int g = Math.round(Color.green(color) + (Color.green(target) - Color.green(color)) * ratio);
@@ -4818,16 +5155,22 @@ public class MainActivity extends Activity {
 
     private void refreshCloudBooks() {
         if (cloudBusy) {
+            if (cloudPullRefresh != null) {
+                cloudPullRefresh.setRefreshing(false);
+            }
             setStatus("正在与云端通信，请稍候");
             return;
         }
         final String base = getCloudBaseUrl();
         if (base == null) {
+            if (cloudPullRefresh != null) {
+                cloudPullRefresh.setRefreshing(false);
+            }
             return;
         }
         cloudBusy = true;
-        if (cloudRefreshButton != null) {
-            cloudRefreshButton.setLoading(true);
+        if (cloudPullRefresh != null) {
+            cloudPullRefresh.setRefreshing(true);
         }
         setStatus("正在获取云端词书列表...");
         if (cloudSummaryView != null) {
@@ -4854,8 +5197,8 @@ public class MainActivity extends Activity {
                         return;
                     }
                     cloudBusy = false;
-                    if (cloudRefreshButton != null) {
-                        cloudRefreshButton.setLoading(false);
+                    if (cloudPullRefresh != null) {
+                        cloudPullRefresh.setRefreshing(false);
                     }
                     appendLog("cloud list failed: " + message);
                     setStatus("获取云端词书失败: " + message);
@@ -4898,12 +5241,12 @@ public class MainActivity extends Activity {
                     }
                     cloudBusy = false;
                     appendLog("cloud book ready: title=" + book.title
-                            + " words=" + book.words.size());
+                            + " uid=" + book.uid + " words=" + book.words.size());
                     if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
                         setStatus("设备已断开，无法上传云端词书");
                         return;
                     }
-                    startBookUpload(book.title, book.words, null);
+                    startBookUpload(book, null);
                 });
             } catch (Exception e) {
                 final String message = (e.getMessage() != null)
@@ -5244,6 +5587,8 @@ public class MainActivity extends Activity {
         ImportedBook book = new ImportedBook();
         JSONArray array;
         String title = fallbackTitle;
+        String uid = "";
+        String imageUrl = "";
         if (trimmed.startsWith("[")) {
             array = new JSONArray(trimmed);
         } else {
@@ -5252,6 +5597,8 @@ public class MainActivity extends Activity {
             if (!rootTitle.isEmpty()) {
                 title = rootTitle;
             }
+            uid = firstJsonString(root, "uid", "book_uid");
+            imageUrl = firstJsonString(root, "image_url", "cover_url");
             array = root.optJSONArray("words");
             if (array == null) {
                 array = root.optJSONArray("items");
@@ -5261,6 +5608,8 @@ public class MainActivity extends Activity {
             }
         }
         book.title = (title == null || title.trim().isEmpty()) ? fallbackTitle : title.trim();
+        book.uid = normalizeBookUid(uid);
+        book.imageUrl = normalizeBookImageUrl(imageUrl);
         for (int i = 0; i < array.length(); i++) {
             Object item = array.get(i);
             String word = "";
@@ -5444,6 +5793,8 @@ public class MainActivity extends Activity {
         String title = (fallbackTitle == null || fallbackTitle.trim().isEmpty())
                 ? "导入词书" : fallbackTitle.trim();
         book.title = title;
+        book.uid = normalizeBookUid("");
+        book.imageUrl = normalizeBookImageUrl("");
         for (int r = startRow; r < records.size(); r++) {
             List<String> rec = records.get(r);
             String word = getCell(rec, wordCol).trim();

@@ -80,7 +80,13 @@ public class LoadingButton extends FrameLayout {
         int textColor;
         int spinnerColor;
         int rippleColor;
-        if (style == STYLE_PRIMARY) {
+        if (!enabledState && !loading) {
+            bgColor = 0xFFE5E7EB;
+            borderColor = 0xFFCBD5E1;
+            textColor = 0xFF9CA3AF;
+            spinnerColor = 0xFF9CA3AF;
+            rippleColor = 0x00000000;
+        } else if (style == STYLE_PRIMARY) {
             bgColor = 0xFF2563EB;
             borderColor = 0xFF1E40AF;
             textColor = 0xFFFFFFFF;
@@ -165,6 +171,7 @@ public class LoadingButton extends FrameLayout {
             label.setVisibility(VISIBLE);
             progress.setVisibility(GONE);
         }
+        applyStyle();
         updateInteractiveState();
     }
 
@@ -174,8 +181,13 @@ public class LoadingButton extends FrameLayout {
 
     @Override
     public void setEnabled(boolean enabled) {
+        if (enabledState == enabled) {
+            super.setEnabled(enabled);
+            return;
+        }
         enabledState = enabled;
         super.setEnabled(enabled);
+        applyStyle();
         updateInteractiveState();
     }
 
@@ -183,11 +195,7 @@ public class LoadingButton extends FrameLayout {
         boolean interactive = enabledState && !loading;
         setClickable(interactive);
         setFocusable(interactive);
-        if (loading) {
-            setAlpha(1f);
-        } else {
-            setAlpha(enabledState ? 1f : 0.45f);
-        }
+        setAlpha(1f);
     }
 
     @Override
