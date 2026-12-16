@@ -104,7 +104,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.1";
+    private static final String APP_VERSION = "2.2";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -158,14 +158,30 @@ public class MainActivity extends Activity {
     private boolean scanning;
     private TextView statusView;
     private TextView deviceSummaryView;
-    private LinearLayout boundDeviceContainer;
+    private LinearLayout scanPage;
+    private LinearLayout foundPage;
+    private LinearLayout connectedContainer;
+    private ScanRadarView radarView;
+    private TextView scanStatusText;
+    private TextView scanPageHint;
+    private ImageView foundHeroImage;
+    private TextView foundNameView;
+    private TextView foundAddressView;
+    private TextView foundStatusText;
+    private Button foundConnectButton;
+    private SwipePager connectedPager;
+    private TextView[] pageDots;
+    private TextView deviceTitleView;
+    private TextView connectedAddressView;
+    private LinearLayout drawerLayer;
+    private View drawerScrim;
+    private LinearLayout drawerPanel;
+    private LinearLayout appUpdateOverlay;
+    private LinearLayout debugOverlay;
+    private ScanDevice pendingScanDevice;
+    private boolean pendingStartScan;
     private String connectedDeviceAddress;
-    private Dialog deviceScanDialog;
-    private TextView scanDialogStatusView;
-    private LinearLayout scanResultContainer;
-    private final List<ScanDevice> scanDevices = new ArrayList<>();
-    private final Map<String, ScanDevice> scanDeviceByAddress = new HashMap<>();
-    private boolean openScanAfterPermission;
+    private String connectedDeviceName = DEVICE_NAME;
     private int scanGeneration;
     private TextView bookSummaryView;
     private TextView storageSummaryView;
@@ -211,8 +227,6 @@ public class MainActivity extends Activity {
     private PendingUpload pendingUpload;
     private CheckBox screensaverEnabledView;
     private EditText screensaverTimeoutView;
-    private Button advancedToggle;
-    private LinearLayout advancedPanel;
     private final SimpleDateFormat logTimeFormat =
             new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
     private final SimpleDateFormat deviceTimeFormat =
@@ -338,15 +352,18 @@ public class MainActivity extends Activity {
                 return;
             }
             final int rssi = result.getRssi();
-            handler.post(() -> addOrUpdateScanDevice(deviceName, address, rssi));
+            handler.post(() -> onScanDiscovery(deviceName, address, rssi));
         }
 
         @Override
         public void onScanFailed(int errorCode) {
             handler.post(() -> {
                 scanning = false;
-                if (scanDialogStatusView != null) {
-                    scanDialogStatusView.setText("扫描失败: " + errorCode);
+                if (radarView != null) {
+                    radarView.setScanning(false);
+                }
+                if (scanStatusText != null) {
+                    scanStatusText.setText("扫描失败，请点击“重新搜索”");
                 }
                 setStatus("扫描失败: " + errorCode);
             });
@@ -378,10 +395,10 @@ public class MainActivity extends Activity {
                 }
                 connectedDeviceAddress = address;
                 if (address != null) {
-                    bindDevice(deviceName, address);
+                    rememberDeviceName(deviceName, address);
                 }
                 persistDeviceConnection();
-                handler.post(MainActivity.this::refreshSavedDeviceList);
+                showConnectedPages();
                 try {
                     g.discoverServices();
                 } catch (SecurityException e) {
@@ -407,13 +424,18 @@ public class MainActivity extends Activity {
                     if (otaReconnectAttempts >= 3) {
                         appendLog("OTA reconnect failed after retries");
                         cancelOtaReconnect();
-                        setStatus("自动重连失败，请点击“扫描并连接”");
+                        setStatus("自动重连失败，请重新搜索设备");
+                        showScanningPageAndStart();
                     } else {
                         appendLog("OTA reconnect failed, retry "
                                 + otaReconnectAttempts);
                         setStatus("重新连接失败，正在重试...");
                         scheduleOtaReconnect(2500);
                     }
+                } else {
+                    appendLog("device disconnected, starting scan");
+                    setStatus("设备已断开，正在重新搜索...");
+                    showScanningPageAndStart();
                 }
             }
         }
@@ -630,16 +652,17 @@ public class MainActivity extends Activity {
             cloudUrlView.setText(prefs.getString(PREF_CLOUD_BASE_URL,
                     DEFAULT_CLOUD_BASE_URL));
         }
-        refreshSavedDeviceList();
         appendLog("app version " + APP_VERSION);
 
         BluetoothManager manager = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         adapter = manager != null ? manager.getAdapter() : null;
 
         if (!hasPermissions()) {
+            pendingStartScan = true;
             requestPermissions(requiredPermissions(), REQ_PERMISSIONS);
         } else {
-            setStatus("Ready");
+            setStatus("准备搜索设备...");
+            handler.post(this::showScanningPageAndStart);
         }
     }
 
@@ -680,18 +703,25 @@ public class MainActivity extends Activity {
     }
 
     private void buildUi() {
-        LinearLayout screen = new LinearLayout(this);
-        screen.setOrientation(LinearLayout.VERTICAL);
-        screen.setBackgroundColor(COLOR_BG);
-        setContentView(screen);
+        FrameLayout rootScreen = new FrameLayout(this);
+        rootScreen.setBackgroundColor(COLOR_BG);
+        setContentView(rootScreen);
 
-        // Top header
+        // Main container
+        LinearLayout mainScreen = new LinearLayout(this);
+        mainScreen.setOrientation(LinearLayout.VERTICAL);
+        mainScreen.setBackgroundColor(COLOR_BG);
+        rootScreen.addView(mainScreen, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Top brand bar: hamburger menu + WordCard logo
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.VERTICAL);
         header.setBackgroundColor(COLOR_CARD);
-        header.setPadding(dp(20), dp(16), dp(20), dp(12));
+        header.setPadding(dp(8), dp(6), dp(12), dp(6));
         header.setElevation(dp(1));
-        screen.addView(header, new LinearLayout.LayoutParams(
+        mainScreen.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -702,132 +732,272 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView title = new TextView(this);
-        title.setText("WordCard");
-        title.setTextSize(24);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(COLOR_TEXT);
-        titleRow.addView(title, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ImageView menuButton = new ImageView(this);
+        menuButton.setImageResource(R.drawable.ic_menu);
+        menuButton.setColorFilter(COLOR_TEXT);
+        menuButton.setPadding(dp(10), dp(10), dp(10), dp(10));
+        menuButton.setBackground(roundedBackground(0x00000000, 12f, 0));
+        menuButton.setOnClickListener(v -> openDrawer());
+        titleRow.addView(menuButton, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
-        TextView version = new TextView(this);
-        version.setText("v" + APP_VERSION);
-        version.setTextSize(12);
-        version.setTextColor(COLOR_MUTED);
-        titleRow.addView(version);
-
-        TextView subtitle = new TextView(this);
-        subtitle.setText("智能单词卡");
-        subtitle.setTextSize(12);
-        subtitle.setTextColor(COLOR_MUTED);
-        LinearLayout.LayoutParams subtitleLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        subtitleLp.topMargin = dp(2);
-        header.addView(subtitle, subtitleLp);
+        TextView brandTitle = new TextView(this);
+        brandTitle.setText("WordCard");
+        brandTitle.setTextSize(24);
+        brandTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        brandTitle.setTextColor(COLOR_TEXT);
+        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        brandLp.leftMargin = dp(4);
+        titleRow.addView(brandTitle, brandLp);
 
         statusView = new TextView(this);
         statusView.setText("Starting...");
-        statusView.setTextSize(12);
-        statusView.setTextColor(COLOR_PRIMARY);
-        statusView.setBackground(roundedBackground(COLOR_PRIMARY_SOFT, 10f, 0));
-        statusView.setPadding(dp(12), dp(8), dp(12), dp(8));
-        statusView.setLineSpacing(0f, 1.1f);
-        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        statusLp.topMargin = dp(10);
-        header.addView(statusView, statusLp);
-
-        // Tab pages
-        FrameLayout content = new FrameLayout(this);
-        screen.addView(content, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        final ScrollView[] tabScrolls = new ScrollView[4];
-        final LinearLayout[] roots = new LinearLayout[4];
-        for (int i = 0; i < 4; i++) {
-            ScrollView scroll = new ScrollView(this);
-            scroll.setFillViewport(true);
-            LinearLayout root = new LinearLayout(this);
-            root.setOrientation(LinearLayout.VERTICAL);
-            root.setPadding(dp(16), dp(14), dp(16), dp(18));
-            scroll.addView(root, new ScrollView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
-            scroll.setVisibility(View.GONE);
-            content.addView(scroll, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT));
-            tabScrolls[i] = scroll;
-            roots[i] = root;
-        }
-
-        // ---------------- Device tab ----------------
-        LinearLayout deviceRoot = roots[0];
-        {
-            LinearLayout deviceHeaderRow = new LinearLayout(this);
-            deviceHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
-            deviceHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
-            LinearLayout.LayoutParams headerRowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            headerRowLp.bottomMargin = dp(10);
-            deviceRoot.addView(deviceHeaderRow, headerRowLp);
-
-            LinearLayout headerTextCol = new LinearLayout(this);
-            headerTextCol.setOrientation(LinearLayout.VERTICAL);
-            deviceHeaderRow.addView(headerTextCol, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            TextView devicePageTitle = new TextView(this);
-            devicePageTitle.setText("我的设备");
-            devicePageTitle.setTextSize(20);
-            devicePageTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            devicePageTitle.setTextColor(COLOR_TEXT);
-            headerTextCol.addView(devicePageTitle);
-
-            TextView devicePageHint = new TextView(this);
-            devicePageHint.setText("已绑定的 WordCard 设备");
-            devicePageHint.setTextSize(12);
-            devicePageHint.setTextColor(COLOR_MUTED);
-            headerTextCol.addView(devicePageHint);
-
-            TextView addDeviceButton = new TextView(this);
-            addDeviceButton.setText("+");
-            addDeviceButton.setTextSize(26);
-            addDeviceButton.setTypeface(Typeface.DEFAULT_BOLD);
-            addDeviceButton.setTextColor(Color.WHITE);
-            addDeviceButton.setGravity(Gravity.CENTER);
-            addDeviceButton.setBackground(roundedBackground(COLOR_PRIMARY, 22f, 0));
-            addDeviceButton.setElevation(dp(2));
-            addDeviceButton.setOnClickListener(v -> openDeviceScanDialog());
-            LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(dp(44), dp(44));
-            deviceHeaderRow.addView(addDeviceButton, addLp);
-        }
-        boundDeviceContainer = new LinearLayout(this);
-        boundDeviceContainer.setOrientation(LinearLayout.VERTICAL);
-        deviceRoot.addView(boundDeviceContainer, new LinearLayout.LayoutParams(
+        statusView.setTextSize(11);
+        statusView.setTextColor(COLOR_MUTED);
+        statusView.setPadding(dp(12), dp(2), dp(8), dp(4));
+        statusView.setSingleLine(true);
+        statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        header.addView(statusView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Content area: scanning / found / connected pages
+        FrameLayout contentArea = new FrameLayout(this);
+        mainScreen.addView(contentArea, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // -------- Scanning page --------
+        scanPage = new LinearLayout(this);
+        scanPage.setOrientation(LinearLayout.VERTICAL);
+        scanPage.setGravity(Gravity.CENTER_HORIZONTAL);
+        scanPage.setBackgroundColor(COLOR_CARD);
+        scanPage.setPadding(dp(24), dp(12), dp(24), dp(24));
+        contentArea.addView(scanPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        View scanTopSpacer = new View(this);
+        scanPage.addView(scanTopSpacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        radarView = new ScanRadarView(this);
+        LinearLayout.LayoutParams radarLp = new LinearLayout.LayoutParams(
+                dp(156), dp(156));
+        radarLp.topMargin = dp(20);
+        scanPage.addView(radarView, radarLp);
+
+        scanStatusText = new TextView(this);
+        scanStatusText.setText("正在搜索附近的 WordCard 设备…");
+        scanStatusText.setTextSize(15);
+        scanStatusText.setTextColor(COLOR_TEXT);
+        scanStatusText.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams scanTextLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        scanTextLp.topMargin = dp(24);
+        scanPage.addView(scanStatusText, scanTextLp);
+
+        scanPageHint = new TextView(this);
+        scanPageHint.setText("请确保设备已开机并靠近手机");
+        scanPageHint.setTextSize(12);
+        scanPageHint.setTextColor(COLOR_MUTED);
+        scanPageHint.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams scanHintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        scanHintLp.topMargin = dp(8);
+        scanPage.addView(scanPageHint, scanHintLp);
+
+        Button scanRetryButton = createButton("重新搜索", BUTTON_SECONDARY,
+                v -> showScanningPageAndStart());
+        LinearLayout.LayoutParams scanRetryLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        scanRetryLp.topMargin = dp(20);
+        scanPage.addView(scanRetryButton, scanRetryLp);
+
+        View scanBottomSpacer = new View(this);
+        scanPage.addView(scanBottomSpacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // -------- Found device confirmation page --------
+        foundPage = new LinearLayout(this);
+        foundPage.setOrientation(LinearLayout.VERTICAL);
+        foundPage.setGravity(Gravity.CENTER_HORIZONTAL);
+        foundPage.setBackgroundColor(COLOR_CARD);
+        foundPage.setPadding(dp(28), dp(20), dp(28), dp(28));
+        foundPage.setVisibility(View.GONE);
+        contentArea.addView(foundPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        View foundTopSpacer = new View(this);
+        foundPage.addView(foundTopSpacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.7f));
+
+        foundHeroImage = new ImageView(this);
+        foundHeroImage.setImageResource(R.drawable.ic_device_demo);
+        foundHeroImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        foundPage.addView(foundHeroImage, new LinearLayout.LayoutParams(
+                dp(210), dp(210)));
+
+        foundNameView = new TextView(this);
+        foundNameView.setText(DEVICE_NAME);
+        foundNameView.setTextSize(23);
+        foundNameView.setTypeface(Typeface.DEFAULT_BOLD);
+        foundNameView.setTextColor(COLOR_TEXT);
+        foundNameView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams foundNameLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        foundNameLp.topMargin = dp(18);
+        foundPage.addView(foundNameView, foundNameLp);
+
+        foundAddressView = new TextView(this);
+        foundAddressView.setText("BLE: --");
+        foundAddressView.setTextSize(12);
+        foundAddressView.setTextColor(COLOR_MUTED);
+        foundAddressView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams foundAddrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        foundAddrLp.topMargin = dp(6);
+        foundPage.addView(foundAddressView, foundAddrLp);
+
+        foundStatusText = new TextView(this);
+        foundStatusText.setText("发现设备，是否连接？");
+        foundStatusText.setTextSize(13);
+        foundStatusText.setTextColor(COLOR_MUTED);
+        foundStatusText.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams foundStatusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        foundStatusLp.topMargin = dp(16);
+        foundPage.addView(foundStatusText, foundStatusLp);
+
+        foundConnectButton = createButton("连接", BUTTON_PRIMARY,
+                v -> connectFoundDevice());
+        foundConnectButton.setTextSize(15);
+        LinearLayout.LayoutParams foundConnectLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+        foundConnectLp.topMargin = dp(26);
+        foundPage.addView(foundConnectButton, foundConnectLp);
+
+        Button foundRescanButton = createButton("重新搜索", BUTTON_SECONDARY,
+                v -> restartScanFromFound());
+        foundRescanButton.setTextSize(15);
+        LinearLayout.LayoutParams foundRescanLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+        foundRescanLp.topMargin = dp(10);
+        foundPage.addView(foundRescanButton, foundRescanLp);
+
+        View foundBottomSpacer = new View(this);
+        foundPage.addView(foundBottomSpacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // -------- Connected pages (horizontal swipe) --------
+        connectedContainer = new LinearLayout(this);
+        connectedContainer.setOrientation(LinearLayout.VERTICAL);
+        connectedContainer.setBackgroundColor(COLOR_BG);
+        connectedContainer.setVisibility(View.GONE);
+        contentArea.addView(connectedContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        connectedPager = new SwipePager(this);
+        connectedContainer.addView(connectedPager, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Page 0: device home (overview + OTA)
+        LinearLayout devicePageRoot = createConnectedPage(connectedPager);
         {
-            LinearLayout card = addCard(deviceRoot);
-            addCardTitle(card, "当前学习状态");
+            LinearLayout pageHeader = new LinearLayout(this);
+            pageHeader.setOrientation(LinearLayout.HORIZONTAL);
+            pageHeader.setGravity(Gravity.CENTER_VERTICAL);
+            devicePageRoot.addView(pageHeader, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            View leftSpacer = new View(this);
+            pageHeader.addView(leftSpacer, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+            deviceTitleView = new TextView(this);
+            deviceTitleView.setText("我的设备");
+            deviceTitleView.setTextSize(20);
+            deviceTitleView.setTypeface(Typeface.create(Typeface.DEFAULT,
+                    Typeface.BOLD_ITALIC));
+            deviceTitleView.setTextColor(COLOR_TEXT);
+            deviceTitleView.setGravity(Gravity.CENTER);
+            pageHeader.addView(deviceTitleView, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            ImageView powerButton = new ImageView(this);
+            powerButton.setImageResource(R.drawable.ic_power);
+            powerButton.setColorFilter(COLOR_TEXT);
+            powerButton.setPadding(dp(10), dp(10), dp(10), dp(10));
+            powerButton.setBackground(roundedBackground(COLOR_CARD, 22f, COLOR_TEXT));
+            powerButton.setContentDescription("断开设备");
+            powerButton.setOnClickListener(v -> disconnectDevice());
+            pageHeader.addView(powerButton, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+            ImageView hero = new ImageView(this);
+            hero.setImageResource(R.drawable.ic_device_demo);
+            hero.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
+                    dp(200), dp(200));
+            heroLp.gravity = Gravity.CENTER_HORIZONTAL;
+            heroLp.topMargin = dp(8);
+            heroLp.bottomMargin = dp(4);
+            devicePageRoot.addView(hero, heroLp);
+
+            connectedAddressView = new TextView(this);
+            connectedAddressView.setText("BLE: --");
+            connectedAddressView.setTextSize(12);
+            connectedAddressView.setTextColor(COLOR_MUTED);
+            connectedAddressView.setGravity(Gravity.CENTER);
+            devicePageRoot.addView(connectedAddressView, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+
             deviceSummaryView = createValueView("尚未连接");
-            card.addView(deviceSummaryView);
-            LinearLayout row = addButtonRow(card);
-            addRowButton(row, "刷新进度", BUTTON_SECONDARY,
+            deviceSummaryView.setTextSize(14);
+            deviceSummaryView.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams summaryLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            summaryLp.topMargin = dp(8);
+            devicePageRoot.addView(deviceSummaryView, summaryLp);
+
+            LinearLayout actionRow = addButtonRow(devicePageRoot);
+            addRowButton(actionRow, "刷新进度", BUTTON_SECONDARY,
                     v -> writeCommand(new byte[]{0x02}));
-            addRowButton(row, "重置进度", BUTTON_DANGER,
+            addRowButton(actionRow, "重置进度", BUTTON_DANGER,
                     v -> writeCommand(new byte[]{0x04}));
-            addRowButton(row, "进入屏保", BUTTON_SECONDARY,
+            addRowButton(actionRow, "进入屏保", BUTTON_SECONDARY,
                     v -> writeCommand(new byte[]{0x06}));
+
+            LinearLayout otaCard = addCard(devicePageRoot);
+            addCardTitle(otaCard, "固件升级 (OTA)");
+            otaSummaryView = createValueView("设备固件：未连接");
+            otaSummaryView.setTextSize(13);
+            otaSummaryView.setTextColor(COLOR_TEXT);
+            otaCard.addView(otaSummaryView);
+            addHint(otaCard, "选择固件工程编译生成的 wordcard.bin（最大 160 KB）。"
+                    + "设备端 CRC32 校验后写入备用 Bank，由 Bootloader 校验并重启；"
+                    + "失败或断电保留原固件。");
+            LinearLayout otaRow = addButtonRow(otaCard);
+            addRowButton(otaRow, "选择固件并升级", BUTTON_PRIMARY,
+                    v -> pickFirmwareFile());
+            addRowButton(otaRow, "读取固件版本", BUTTON_SECONDARY,
+                    v -> writeCommand(new byte[]{0x18}));
         }
 
-        // ---------------- Books tab ----------------
-        LinearLayout booksRoot = roots[1];
+        // Page 1: wordbooks
+        LinearLayout booksPageRoot = createConnectedPage(connectedPager);
         {
-            LinearLayout card = addCard(booksRoot);
+            addPageTitle(booksPageRoot, "词书");
+
+            LinearLayout card = addCard(booksPageRoot);
             addCardTitle(card, "设备词书");
             bookSummaryView = createValueView("连接后自动获取词书列表");
             card.addView(bookSummaryView);
@@ -878,14 +1048,13 @@ public class MainActivity extends Activity {
             addHint(card, "JSON 示例：{\"title\":\"词书标题\",\"words\":[{\"word\":\"apple\","
                     + "\"phonetic\":\"/ˈæpl/\",\"meaning\":\"n. 苹果\"}]}\n"
                     + "CSV：word,phonetic,meaning（首行可为表头）");
-        }
-        {
-            LinearLayout card = addCard(booksRoot);
-            addCardTitle(card, "云端词书");
+
+            LinearLayout cloudCard = addCard(booksPageRoot);
+            addCardTitle(cloudCard, "云端词书");
             cloudSummaryView = createValueView("尚未获取云端词书");
             cloudSummaryView.setTextSize(12);
             cloudSummaryView.setTextColor(COLOR_MUTED);
-            card.addView(cloudSummaryView);
+            cloudCard.addView(cloudSummaryView);
 
             cloudUrlView = new EditText(this);
             styleEditText(cloudUrlView, "云端地址，例如 http://192.168.1.40:8000",
@@ -894,12 +1063,12 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             urlLp.topMargin = dp(6);
-            card.addView(cloudUrlView, urlLp);
+            cloudCard.addView(cloudUrlView, urlLp);
 
-            LinearLayout row = addButtonRow(card);
-            addRowButton(row, "刷新云端词书", BUTTON_SECONDARY,
+            LinearLayout cloudRow = addButtonRow(cloudCard);
+            addRowButton(cloudRow, "刷新云端词书", BUTTON_SECONDARY,
                     v -> refreshCloudBooks());
-            addRowButton(row, "下载到设备", BUTTON_PRIMARY,
+            addRowButton(cloudRow, "下载到设备", BUTTON_PRIMARY,
                     v -> downloadSelectedCloudBook());
 
             cloudBookSpinner = new Spinner(this);
@@ -912,16 +1081,18 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             cloudSpinnerLp.topMargin = dp(4);
-            card.addView(cloudBookSpinner, cloudSpinnerLp);
+            cloudCard.addView(cloudBookSpinner, cloudSpinnerLp);
 
-            addHint(card, "云端无需登录，仅提供词书下载；地址栏可改为局域网 IP、"
+            addHint(cloudCard, "云端无需登录，仅提供词书下载；地址栏可改为局域网 IP、"
                     + "阿里云 IP 或后续域名。");
         }
 
-        // ---------------- Screensaver tab ----------------
-        LinearLayout saverRoot = roots[2];
+        // Page 2: screensaver
+        LinearLayout saverPageRoot = createConnectedPage(connectedPager);
         {
-            LinearLayout card = addCard(saverRoot);
+            addPageTitle(saverPageRoot, "屏保");
+
+            LinearLayout card = addCard(saverPageRoot);
             addCardTitle(card, "自动屏保");
             LinearLayout saverRow = new LinearLayout(this);
             saverRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -952,11 +1123,10 @@ public class MainActivity extends Activity {
                     v -> writeScreensaverConfig());
             addRowButton(saverButtons, "读取屏保配置", BUTTON_SECONDARY,
                     v -> writeCommand(new byte[]{0x07}));
-        }
-        {
-            LinearLayout card = addCard(saverRoot);
-            addCardTitle(card, "自定义屏保图片");
-            addHint(card, "152×152 单色，进入屏保时全刷显示；可从相册选择图片，"
+
+            LinearLayout imageCard = addCard(saverPageRoot);
+            addCardTitle(imageCard, "自定义屏保图片");
+            addHint(imageCard, "152×152 单色，进入屏保时全刷显示；可从相册选择图片，"
                     + "或用涂鸦画板自由绘制/添加文字。");
             screenPreviewView = new ImageView(this);
             screenPreviewView.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -968,7 +1138,7 @@ public class MainActivity extends Activity {
             previewParams.gravity = Gravity.CENTER_HORIZONTAL;
             previewParams.topMargin = dp(10);
             previewParams.bottomMargin = dp(8);
-            card.addView(screenPreviewView, previewParams);
+            imageCard.addView(screenPreviewView, previewParams);
 
             screenDitherView = new CheckBox(this);
             screenDitherView.setText("抖动处理（照片推荐）");
@@ -977,163 +1147,406 @@ public class MainActivity extends Activity {
             screenDitherView.setChecked(true);
             screenDitherView.setOnCheckedChangeListener((buttonView, isChecked) ->
                     updateScreenPreview());
-            card.addView(screenDitherView);
+            imageCard.addView(screenDitherView);
 
-            LinearLayout screenButtons1 = addButtonRow(card);
+            LinearLayout screenButtons1 = addButtonRow(imageCard);
             addRowButton(screenButtons1, "选择图片", BUTTON_SECONDARY,
                     v -> pickScreenImage());
             addRowButton(screenButtons1, "涂鸦画板", BUTTON_SECONDARY,
                     v -> openDrawActivity());
 
-            LinearLayout screenButtons2 = addButtonRow(card);
+            LinearLayout screenButtons2 = addButtonRow(imageCard);
             addRowButton(screenButtons2, "上传屏保", BUTTON_PRIMARY,
                     v -> uploadScreenImage());
             addRowButton(screenButtons2, "恢复默认", BUTTON_SECONDARY,
                     v -> deleteScreenImage());
         }
 
-        // ---------------- More tab ----------------
-        LinearLayout moreRoot = roots[3];
-        {
-            LinearLayout card = addCard(moreRoot);
-            addCardTitle(card, "固件升级 (OTA)");
-            otaSummaryView = createValueView("设备固件：未连接");
-            otaSummaryView.setTextSize(13);
-            otaSummaryView.setTextColor(COLOR_TEXT);
-            card.addView(otaSummaryView);
-            addHint(card, "选择固件工程编译生成的 wordcard.bin（最大 160 KB）。"
-                    + "设备端 CRC32 校验后写入备用 Bank，由 Bootloader 复制并启动；"
-                    + "失败或断电保留原固件。");
-            LinearLayout row = addButtonRow(card);
-            addRowButton(row, "选择固件并升级", BUTTON_PRIMARY,
-                    v -> pickFirmwareFile());
-            addRowButton(row, "读取固件版本", BUTTON_SECONDARY,
-                    v -> writeCommand(new byte[]{0x18}));
-        }
-        {
-            LinearLayout card = addCard(moreRoot);
-            addCardTitle(card, "APP 更新");
-            appUpdateSummaryView = createValueView("当前版本 v" + APP_VERSION
-                    + " · 尚未检查更新");
-            appUpdateSummaryView.setTextSize(13);
-            appUpdateSummaryView.setTextColor(COLOR_MUTED);
-            card.addView(appUpdateSummaryView);
-            addHint(card, "从同一云端地址的 /api/app/latest 检查版本并下载 APK；"
-                    + "首次安装需要允许“安装未知应用”。");
-            LinearLayout row = addButtonRow(card);
-            addRowButton(row, "检查 APP 更新", BUTTON_PRIMARY,
-                    v -> checkAppUpdate());
-            addRowButton(row, "下载并安装", BUTTON_SECONDARY,
-                    v -> downloadAndInstallAppUpdate());
-        }
-        {
-            LinearLayout card = addCard(moreRoot);
-            addCardTitle(card, "调试与日志");
-            addHint(card, "仅供调试使用，普通用户无需展开。");
-            advancedToggle = createButton("显示高级/调试控制", BUTTON_SECONDARY, null);
-            advancedToggle.setOnClickListener(v -> {
-                boolean show = advancedPanel.getVisibility() != View.VISIBLE;
-                advancedPanel.setVisibility(show ? View.VISIBLE : View.GONE);
-                advancedToggle.setText(show ? "隐藏高级/调试控制" : "显示高级/调试控制");
-            });
-            LinearLayout.LayoutParams toggleLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            toggleLp.topMargin = dp(8);
-            card.addView(advancedToggle, toggleLp);
+        connectedPager.setOnPageChangeListener(this::updatePageDots);
 
-            advancedPanel = new LinearLayout(this);
-            advancedPanel.setOrientation(LinearLayout.VERTICAL);
-            advancedPanel.setVisibility(View.GONE);
-            LinearLayout.LayoutParams panelLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            panelLp.topMargin = dp(4);
-            card.addView(advancedPanel, panelLp);
-
-            LinearLayout readRow = addButtonRow(advancedPanel);
-            addRowButton(readRow, "读取 Info", BUTTON_SECONDARY,
-                    v -> readCharacteristic(infoChar));
-            addRowButton(readRow, "读取 Progress", BUTTON_SECONDARY,
-                    v -> readCharacteristic(progressChar));
-
-            indexView = new EditText(this);
-            styleEditText(indexView, "词序号（从 0 开始）",
-                    InputType.TYPE_CLASS_NUMBER);
-            LinearLayout.LayoutParams indexLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            indexLp.topMargin = dp(8);
-            advancedPanel.addView(indexView, indexLp);
-
-            LinearLayout familiarRow = addButtonRow(advancedPanel);
-            addRowButton(familiarRow, "标记熟悉", BUTTON_SECONDARY,
-                    v -> writeFamiliar(true));
-            addRowButton(familiarRow, "取消熟悉", BUTTON_SECONDARY,
-                    v -> writeFamiliar(false));
-
-            TextView logTitle = new TextView(this);
-            logTitle.setText("运行日志");
-            logTitle.setTextSize(13);
-            logTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            logTitle.setTextColor(COLOR_TEXT);
-            LinearLayout.LayoutParams logTitleLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            logTitleLp.topMargin = dp(12);
-            advancedPanel.addView(logTitle, logTitleLp);
-
-            logScrollView = new ScrollView(this);
-            logScrollView.setBackground(roundedBackground(COLOR_SURFACE, 8f, COLOR_BORDER));
-            logView = new TextView(this);
-            logView.setTextSize(10);
-            logView.setTypeface(Typeface.MONOSPACE);
-            logView.setTextColor(COLOR_TEXT);
-            logView.setTextIsSelectable(true);
-            logView.setPadding(dp(10), dp(8), dp(10), dp(8));
-            logScrollView.addView(logView, new ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
-            LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(180));
-            logLp.topMargin = dp(6);
-            advancedPanel.addView(logScrollView, logLp);
-
-            LinearLayout logButtons = addButtonRow(advancedPanel);
-            addRowButton(logButtons, "复制日志", BUTTON_SECONDARY,
-                    v -> copyLog());
-            addRowButton(logButtons, "清空日志", BUTTON_SECONDARY,
-                    v -> logView.setText(""));
-        }
-
-        // Bottom tab bar
-        LinearLayout tabBar = new LinearLayout(this);
-        tabBar.setOrientation(LinearLayout.HORIZONTAL);
-        tabBar.setBackgroundColor(COLOR_CARD);
-        tabBar.setElevation(dp(8));
-        tabBar.setPadding(dp(8), dp(6), dp(8), dp(6));
-        screen.addView(tabBar, new LinearLayout.LayoutParams(
+        LinearLayout dotsRow = new LinearLayout(this);
+        dotsRow.setOrientation(LinearLayout.HORIZONTAL);
+        dotsRow.setGravity(Gravity.CENTER);
+        dotsRow.setPadding(0, dp(4), 0, dp(10));
+        connectedContainer.addView(dotsRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        final TextView[] tabButtons = new TextView[4];
-        String[] tabTitles = {"设备", "词书", "屏保", "更多"};
-        for (int i = 0; i < 4; i++) {
-            final int index = i;
-            TextView tab = new TextView(this);
-            tab.setText(tabTitles[i]);
-            tab.setTextSize(13);
-            tab.setGravity(Gravity.CENTER);
-            tab.setPadding(0, dp(10), 0, dp(10));
-            tab.setOnClickListener(v -> selectTab(tabScrolls, tabButtons, index));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            lp.leftMargin = dp(3);
-            lp.rightMargin = dp(3);
-            tabBar.addView(tab, lp);
-            tabButtons[i] = tab;
+        pageDots = new TextView[3];
+        for (int i = 0; i < 3; i++) {
+            final int page = i;
+            TextView dot = new TextView(this);
+            dot.setText("●");
+            dot.setTextSize(13);
+            dot.setPadding(dp(7), 0, dp(7), 0);
+            dot.setOnClickListener(v -> connectedPager.setCurrentPage(page));
+            dotsRow.addView(dot);
+            pageDots[i] = dot;
         }
-        selectTab(tabScrolls, tabButtons, 0);
+        updatePageDots(0);
+        connectedContainer.setVisibility(View.GONE);
+
+        // Drawer + overlays
+        buildDrawerLayer(rootScreen);
+        buildAppUpdateOverlay(rootScreen);
+        buildDebugOverlay(rootScreen);
+    }
+
+    private LinearLayout createConnectedPage(SwipePager pager) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(12), dp(16), dp(18));
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        pager.addView(scroll);
+        return root;
+    }
+
+    private void addPageTitle(LinearLayout parent, String text) {
+        TextView title = new TextView(this);
+        title.setText(text);
+        title.setTextSize(20);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(COLOR_TEXT);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(2);
+        lp.bottomMargin = dp(12);
+        parent.addView(title, lp);
+    }
+
+    private void updatePageDots(int page) {
+        if (pageDots == null) {
+            return;
+        }
+        for (int i = 0; i < pageDots.length; i++) {
+            if (pageDots[i] != null) {
+                pageDots[i].setTextColor(i == page ? COLOR_TEXT : 0xFFD1D5DB);
+            }
+        }
+    }
+
+    private void buildDrawerLayer(FrameLayout rootScreen) {
+        drawerLayer = new LinearLayout(this);
+        drawerLayer.setVisibility(View.GONE);
+        rootScreen.addView(drawerLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        drawerScrim = new View(this);
+        drawerScrim.setBackgroundColor(0x99000000);
+        drawerScrim.setOnClickListener(v -> closeDrawer());
+        drawerLayer.addView(drawerScrim, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        drawerPanel = new LinearLayout(this);
+        drawerPanel.setOrientation(LinearLayout.VERTICAL);
+        drawerPanel.setBackgroundColor(COLOR_CARD);
+        drawerPanel.setClickable(true);
+        drawerPanel.setElevation(dp(8));
+        int panelWidth = Math.min(dp(320),
+                getResources().getDisplayMetrics().widthPixels - dp(56));
+        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
+                panelWidth, ViewGroup.LayoutParams.MATCH_PARENT);
+        drawerLayer.addView(drawerPanel, panelLp);
+
+        TextView drawerTitle = new TextView(this);
+        drawerTitle.setText("WordCard");
+        drawerTitle.setTextSize(25);
+        drawerTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        drawerTitle.setTextColor(COLOR_TEXT);
+        drawerTitle.setPadding(dp(20), dp(30), dp(20), dp(2));
+        drawerPanel.addView(drawerTitle);
+
+        TextView drawerSubtitle = new TextView(this);
+        drawerSubtitle.setText("智能单词卡 · v" + APP_VERSION);
+        drawerSubtitle.setTextSize(12);
+        drawerSubtitle.setTextColor(COLOR_MUTED);
+        drawerSubtitle.setPadding(dp(20), 0, dp(20), dp(16));
+        drawerPanel.addView(drawerSubtitle);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(COLOR_BORDER);
+        LinearLayout.LayoutParams dividerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.5f)));
+        dividerLp.leftMargin = dp(16);
+        dividerLp.rightMargin = dp(16);
+        drawerPanel.addView(divider, dividerLp);
+
+        addDrawerItem(drawerPanel, R.drawable.ic_download, "APP 更新",
+                "当前版本 v" + APP_VERSION + " · 检查并下载新版本",
+                v -> {
+                    closeDrawer();
+                    showAppUpdateOverlay();
+                });
+
+        addDrawerItem(drawerPanel, R.drawable.ic_search, "重新搜索设备",
+                "断开当前连接并扫描附近设备",
+                v -> {
+                    closeDrawer();
+                    rescanFromMenu();
+                });
+
+        addDrawerItem(drawerPanel, R.drawable.ic_tune, "调试与日志",
+                "高级控制与运行日志",
+                v -> {
+                    closeDrawer();
+                    showDebugOverlay();
+                });
+
+        View spacer = new View(this);
+        drawerPanel.addView(spacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        TextView footer = new TextView(this);
+        footer.setText("设备数据保存在手机本地\n按 BLE 地址区分");
+        footer.setTextSize(11);
+        footer.setTextColor(COLOR_MUTED);
+        footer.setLineSpacing(0f, 1.25f);
+        footer.setPadding(dp(20), dp(12), dp(20), dp(24));
+        drawerPanel.addView(footer);
+    }
+
+    private void addDrawerItem(LinearLayout parent, int iconRes, String title,
+                               String subtitle, View.OnClickListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(20), dp(14), dp(20), dp(14));
+        row.setClickable(true);
+        row.setBackground(roundedBackground(0x00000000, 0f, 0));
+        row.setOnClickListener(listener);
+        parent.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(iconRes);
+        icon.setColorFilter(COLOR_TEXT);
+        row.addView(icon, new LinearLayout.LayoutParams(dp(24), dp(24)));
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        textLp.leftMargin = dp(16);
+        row.addView(textCol, textLp);
+
+        TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextSize(15);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setTextColor(COLOR_TEXT);
+        textCol.addView(titleView);
+
+        TextView subtitleView = new TextView(this);
+        subtitleView.setText(subtitle);
+        subtitleView.setTextSize(11);
+        subtitleView.setTextColor(COLOR_MUTED);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(2);
+        textCol.addView(subtitleView, subLp);
+    }
+
+    private void addOverlayHeader(LinearLayout parent, String title) {
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(COLOR_CARD);
+        header.setPadding(dp(8), dp(6), dp(16), dp(6));
+        header.setElevation(dp(1));
+        parent.addView(header, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        ImageView back = new ImageView(this);
+        back.setImageResource(R.drawable.ic_back);
+        back.setColorFilter(COLOR_TEXT);
+        back.setPadding(dp(10), dp(10), dp(10), dp(10));
+        back.setOnClickListener(v -> hideOverlays());
+        header.addView(back, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextSize(19);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setTextColor(COLOR_TEXT);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        titleLp.leftMargin = dp(4);
+        header.addView(titleView, titleLp);
+    }
+
+    private void buildAppUpdateOverlay(FrameLayout rootScreen) {
+        appUpdateOverlay = new LinearLayout(this);
+        appUpdateOverlay.setOrientation(LinearLayout.VERTICAL);
+        appUpdateOverlay.setBackgroundColor(COLOR_BG);
+        appUpdateOverlay.setVisibility(View.GONE);
+        rootScreen.addView(appUpdateOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        addOverlayHeader(appUpdateOverlay, "APP 更新");
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        appUpdateOverlay.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(14), dp(16), dp(18));
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout card = addCard(root);
+        addCardTitle(card, "APP 更新");
+        appUpdateSummaryView = createValueView("当前版本 v" + APP_VERSION
+                + " · 尚未检查更新");
+        appUpdateSummaryView.setTextSize(13);
+        appUpdateSummaryView.setTextColor(COLOR_MUTED);
+        card.addView(appUpdateSummaryView);
+        addHint(card, "从云端地址的 /api/app/latest 检查版本并下载 APK；"
+                + "首次安装需要允许“安装未知应用”。");
+        LinearLayout row = addButtonRow(card);
+        addRowButton(row, "检查 APP 更新", BUTTON_PRIMARY,
+                v -> checkAppUpdate());
+        addRowButton(row, "下载并安装", BUTTON_SECONDARY,
+                v -> downloadAndInstallAppUpdate());
+        addHint(root, "云端地址可在“词书”页面修改。");
+    }
+
+    private void buildDebugOverlay(FrameLayout rootScreen) {
+        debugOverlay = new LinearLayout(this);
+        debugOverlay.setOrientation(LinearLayout.VERTICAL);
+        debugOverlay.setBackgroundColor(COLOR_BG);
+        debugOverlay.setVisibility(View.GONE);
+        rootScreen.addView(debugOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        addOverlayHeader(debugOverlay, "调试与日志");
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        debugOverlay.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(14), dp(16), dp(18));
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout controlCard = addCard(root);
+        addCardTitle(controlCard, "高级控制");
+        LinearLayout readRow = addButtonRow(controlCard);
+        addRowButton(readRow, "读取 Info", BUTTON_SECONDARY,
+                v -> readCharacteristic(infoChar));
+        addRowButton(readRow, "读取 Progress", BUTTON_SECONDARY,
+                v -> readCharacteristic(progressChar));
+
+        indexView = new EditText(this);
+        styleEditText(indexView, "词序号（从 0 开始）",
+                InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams indexLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        indexLp.topMargin = dp(8);
+        controlCard.addView(indexView, indexLp);
+
+        LinearLayout familiarRow = addButtonRow(controlCard);
+        addRowButton(familiarRow, "标记熟悉", BUTTON_SECONDARY,
+                v -> writeFamiliar(true));
+        addRowButton(familiarRow, "取消熟悉", BUTTON_SECONDARY,
+                v -> writeFamiliar(false));
+
+        LinearLayout logCard = addCard(root);
+        addCardTitle(logCard, "运行日志");
+        logScrollView = new ScrollView(this);
+        logScrollView.setBackground(roundedBackground(COLOR_SURFACE, 8f, COLOR_BORDER));
+        logView = new TextView(this);
+        logView.setTextSize(10);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setTextColor(COLOR_TEXT);
+        logView.setTextIsSelectable(true);
+        logView.setPadding(dp(10), dp(8), dp(10), dp(8));
+        logScrollView.addView(logView, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        logCard.addView(logScrollView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300)));
+
+        LinearLayout logButtons = addButtonRow(logCard);
+        addRowButton(logButtons, "复制日志", BUTTON_SECONDARY,
+                v -> copyLog());
+        addRowButton(logButtons, "清空日志", BUTTON_SECONDARY,
+                v -> logView.setText(""));
+    }
+
+    private void openDrawer() {
+        if (drawerLayer == null) {
+            return;
+        }
+        drawerLayer.setVisibility(View.VISIBLE);
+        drawerScrim.setAlpha(0f);
+        drawerPanel.post(() -> {
+            if (drawerLayer == null) {
+                return;
+            }
+            drawerPanel.setTranslationX(-drawerPanel.getWidth());
+            drawerPanel.animate().translationX(0f).setDuration(220).start();
+            drawerScrim.animate().alpha(1f).setDuration(220).start();
+        });
+    }
+
+    private void closeDrawer() {
+        if ((drawerLayer == null) || (drawerLayer.getVisibility() != View.VISIBLE)) {
+            return;
+        }
+        drawerPanel.animate().translationX(-drawerPanel.getWidth())
+                .setDuration(180)
+                .withEndAction(() -> {
+                    if (drawerLayer != null) {
+                        drawerLayer.setVisibility(View.GONE);
+                    }
+                }).start();
+        drawerScrim.animate().alpha(0f).setDuration(180).start();
+    }
+
+    private void showAppUpdateOverlay() {
+        if (debugOverlay != null) {
+            debugOverlay.setVisibility(View.GONE);
+        }
+        if (appUpdateOverlay != null) {
+            appUpdateOverlay.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void showDebugOverlay() {
+        if (appUpdateOverlay != null) {
+            appUpdateOverlay.setVisibility(View.GONE);
+        }
+        if (debugOverlay != null) {
+            debugOverlay.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void hideOverlays() {
+        if (appUpdateOverlay != null) {
+            appUpdateOverlay.setVisibility(View.GONE);
+        }
+        if (debugOverlay != null) {
+            debugOverlay.setVisibility(View.GONE);
+        }
     }
 
     private void selectTab(ScrollView[] scrolls, TextView[] buttons, int selected) {
@@ -1293,175 +1706,141 @@ public class MainActivity extends Activity {
                 all &= result == PackageManager.PERMISSION_GRANTED;
             }
             setStatus(all ? "Ready" : "BLE permissions denied");
-            if (all && openScanAfterPermission) {
-                openScanAfterPermission = false;
-                handler.post(this::openDeviceScanDialog);
-            } else if (!all) {
-                openScanAfterPermission = false;
+            if (all) {
+                pendingStartScan = false;
+                handler.post(this::showScanningPageAndStart);
+            } else {
+                pendingStartScan = false;
+                if (scanStatusText != null) {
+                    scanStatusText.setText("需要蓝牙权限才能搜索设备");
+                }
             }
         }
     }
 
     private void startScan() {
-        openDeviceScanDialog();
+        showScanningPageAndStart();
     }
 
-    private void openDeviceScanDialog() {
+    private void showScanningPageAndStart() {
+        if (scanPage == null) {
+            return;
+        }
+        if (foundConnectButton != null) {
+            foundConnectButton.setEnabled(true);
+            foundConnectButton.setText("连接");
+        }
+        scanPage.setVisibility(View.VISIBLE);
+        if (foundPage != null) {
+            foundPage.setVisibility(View.GONE);
+        }
+        if (connectedContainer != null) {
+            connectedContainer.setVisibility(View.GONE);
+        }
+        pendingScanDevice = null;
         if (!hasPermissions()) {
-            openScanAfterPermission = true;
+            pendingStartScan = true;
             requestPermissions(requiredPermissions(), REQ_PERMISSIONS);
             return;
         }
         if ((adapter == null) || !adapter.isEnabled()) {
-            setStatus("请先开启手机蓝牙");
-            return;
-        }
-        if ((deviceScanDialog != null) && deviceScanDialog.isShowing()) {
-            return;
-        }
-        scanDevices.clear();
-        scanDeviceByAddress.clear();
-        scanResultContainer = null;
-        scanDialogStatusView = null;
-
-        deviceScanDialog = new Dialog(this);
-        deviceScanDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        LinearLayout container = new LinearLayout(this);
-        container.setOrientation(LinearLayout.VERTICAL);
-        container.setBackground(roundedBackground(COLOR_CARD, 18f, 0));
-        container.setPadding(dp(16), dp(16), dp(16), dp(14));
-
-        LinearLayout dialogHeader = new LinearLayout(this);
-        dialogHeader.setOrientation(LinearLayout.HORIZONTAL);
-        dialogHeader.setGravity(Gravity.CENTER_VERTICAL);
-        container.addView(dialogHeader, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        TextView dialogTitle = new TextView(this);
-        dialogTitle.setText("扫描并添加设备");
-        dialogTitle.setTextSize(18);
-        dialogTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        dialogTitle.setTextColor(COLOR_TEXT);
-        dialogHeader.addView(dialogTitle, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView closeText = new TextView(this);
-        closeText.setText("关闭");
-        closeText.setTextSize(13);
-        closeText.setTextColor(COLOR_PRIMARY);
-        closeText.setPadding(dp(10), dp(4), dp(2), dp(4));
-        closeText.setOnClickListener(v -> {
-            if (deviceScanDialog != null) {
-                deviceScanDialog.dismiss();
+            if (radarView != null) {
+                radarView.setScanning(false);
             }
-        });
-        dialogHeader.addView(closeText);
-
-        scanDialogStatusView = new TextView(this);
-        scanDialogStatusView.setText("正在扫描附近的 WordCard 设备...");
-        scanDialogStatusView.setTextSize(12);
-        scanDialogStatusView.setTextColor(COLOR_MUTED);
-        LinearLayout.LayoutParams scanStatusLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        scanStatusLp.topMargin = dp(4);
-        container.addView(scanDialogStatusView, scanStatusLp);
-
-        ScrollView resultScroll = new ScrollView(this);
-        resultScroll.setFillViewport(false);
-        scanResultContainer = new LinearLayout(this);
-        scanResultContainer.setOrientation(LinearLayout.VERTICAL);
-        resultScroll.addView(scanResultContainer, new ScrollView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams resultLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(360));
-        resultLp.topMargin = dp(8);
-        container.addView(resultScroll, resultLp);
-
-        LinearLayout dialogButtons = addButtonRow(container);
-        addRowButton(dialogButtons, "重新扫描", BUTTON_SECONDARY,
-                v -> startDeviceScan());
-        addRowButton(dialogButtons, "关闭", BUTTON_PRIMARY,
-                v -> {
-                    if (deviceScanDialog != null) {
-                        deviceScanDialog.dismiss();
-                    }
-                });
-
-        deviceScanDialog.setContentView(container);
-        deviceScanDialog.setOnDismissListener(d -> {
-            stopScan();
-            deviceScanDialog = null;
-            scanResultContainer = null;
-            scanDialogStatusView = null;
-        });
-        deviceScanDialog.show();
-        Window window = deviceScanDialog.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawableResource(android.R.color.transparent);
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
-            lp.copyFrom(window.getAttributes());
-            lp.width = (int) (getResources().getDisplayMetrics().widthPixels * 0.9f);
-            lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
-            window.setAttributes(lp);
-            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            window.setDimAmount(0.35f);
+            if (scanStatusText != null) {
+                scanStatusText.setText("请先开启手机蓝牙");
+            }
+            if (scanPageHint != null) {
+                scanPageHint.setText("开启蓝牙后点击下方“重新搜索”");
+            }
+            setStatus("请开启手机蓝牙");
+            return;
         }
-        startDeviceScan();
+        startBleScan();
     }
 
-    private void startDeviceScan() {
+    private void startBleScan() {
         if (!hasPermissions()) {
             return;
         }
         if ((adapter == null) || !adapter.isEnabled()) {
-            if (scanDialogStatusView != null) {
-                scanDialogStatusView.setText("请先开启手机蓝牙");
+            if (radarView != null) {
+                radarView.setScanning(false);
+            }
+            if (scanStatusText != null) {
+                scanStatusText.setText("请先开启手机蓝牙");
             }
             return;
         }
         stopScan();
         scanner = adapter.getBluetoothLeScanner();
         if (scanner == null) {
-            if (scanDialogStatusView != null) {
-                scanDialogStatusView.setText("蓝牙扫描不可用");
+            if (radarView != null) {
+                radarView.setScanning(false);
+            }
+            if (scanStatusText != null) {
+                scanStatusText.setText("蓝牙扫描不可用");
             }
             return;
         }
-        scanDevices.clear();
-        scanDeviceByAddress.clear();
-        rebuildScanResultCards();
-        if (scanDialogStatusView != null) {
-            scanDialogStatusView.setText("正在扫描附近的 WordCard 设备...");
+        pendingScanDevice = null;
+        if (scanPage != null) {
+            scanPage.setVisibility(View.VISIBLE);
         }
+        if (foundPage != null) {
+            foundPage.setVisibility(View.GONE);
+        }
+        if (connectedContainer != null) {
+            connectedContainer.setVisibility(View.GONE);
+        }
+        if (foundConnectButton != null) {
+            foundConnectButton.setEnabled(true);
+            foundConnectButton.setText("连接");
+        }
+        if (radarView != null) {
+            radarView.setScanning(true);
+        }
+        if (scanStatusText != null) {
+            scanStatusText.setText("正在搜索附近的 WordCard 设备…");
+        }
+        if (scanPageHint != null) {
+            scanPageHint.setText("请确保设备已开机并靠近手机");
+        }
+        setStatus("正在搜索附近的 WordCard 设备...");
         scanning = true;
         final int generation = ++scanGeneration;
         try {
             scanner.startScan(deviceScanCallback);
-            appendLog("scan dialog start");
+            appendLog("scan start");
             handler.postDelayed(() -> {
                 if ((generation == scanGeneration) && scanning) {
                     stopScan();
-                    if ((deviceScanDialog != null) && deviceScanDialog.isShowing()
-                            && (scanDialogStatusView != null)) {
-                        scanDialogStatusView.setText(scanDevices.isEmpty()
-                                ? "未发现设备，可点击“重新扫描”"
-                                : ("扫描完成，发现 " + scanDevices.size() + " 台设备"));
+                    if (scanStatusText != null) {
+                        scanStatusText.setText("未找到任何 WordCard 设备");
                     }
+                    if (scanPageHint != null) {
+                        scanPageHint.setText("请确认设备已开机并靠近手机，然后点击“重新搜索”");
+                    }
+                    setStatus("未找到附近设备");
+                    appendLog("scan timeout: no device");
                 }
-            }, 12000);
+            }, 15000);
         } catch (SecurityException e) {
             scanning = false;
-            if (scanDialogStatusView != null) {
-                scanDialogStatusView.setText("扫描权限被拒绝");
+            if (radarView != null) {
+                radarView.setScanning(false);
+            }
+            if (scanStatusText != null) {
+                scanStatusText.setText("扫描权限被拒绝");
             }
         }
     }
 
     private void stopScan() {
         scanGeneration++;
+        if (radarView != null) {
+            radarView.setScanning(false);
+        }
         if (!scanning || (scanner == null)) {
             scanning = false;
             return;
@@ -1473,133 +1852,87 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void addOrUpdateScanDevice(String name, String address, int rssi) {
-        if ((deviceScanDialog == null) || !deviceScanDialog.isShowing()) {
+    private void onScanDiscovery(String name, String address, int rssi) {
+        if (!scanning || (scanPage == null) || (scanPage.getVisibility() != View.VISIBLE)) {
             return;
         }
-        ScanDevice device = scanDeviceByAddress.get(address);
-        if (device == null) {
-            device = new ScanDevice();
-            device.address = address;
-            device.name = name;
-            device.rssi = rssi;
-            scanDeviceByAddress.put(address, device);
-            scanDevices.add(device);
-        } else {
-            device.name = name;
-            device.rssi = rssi;
-        }
-        scanDevices.sort((a, b) -> Integer.compare(b.rssi, a.rssi));
-        rebuildScanResultCards();
-        if (scanDialogStatusView != null) {
-            scanDialogStatusView.setText("已发现 " + scanDevices.size()
-                    + " 台设备，点击“连接”绑定并连接");
-        }
-    }
-
-    private void rebuildScanResultCards() {
-        if (scanResultContainer == null) {
+        if ((foundPage != null) && (foundPage.getVisibility() == View.VISIBLE)) {
             return;
         }
-        scanResultContainer.removeAllViews();
-        if (scanDevices.isEmpty()) {
-            TextView hint = new TextView(this);
-            hint.setText("正在搜索附近设备...");
-            hint.setTextSize(13);
-            hint.setTextColor(COLOR_MUTED);
-            hint.setGravity(Gravity.CENTER);
-            hint.setPadding(0, dp(32), 0, dp(32));
-            scanResultContainer.addView(hint, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        if ((connectedContainer != null) &&
+                (connectedContainer.getVisibility() == View.VISIBLE)) {
             return;
         }
-        for (ScanDevice device : scanDevices) {
-            scanResultContainer.addView(createScanDeviceCard(device));
+        stopScan();
+        pendingScanDevice = new ScanDevice();
+        pendingScanDevice.name = name;
+        pendingScanDevice.address = address;
+        pendingScanDevice.rssi = rssi;
+        appendLog("found " + name + " " + address + " rssi=" + rssi);
+        if (foundNameView != null) {
+            foundNameView.setText(name);
         }
+        if (foundAddressView != null) {
+            foundAddressView.setText("BLE: " + address + " · 信号 " + rssi + " dBm");
+        }
+        if (foundStatusText != null) {
+            foundStatusText.setText("发现设备，是否连接？");
+        }
+        if (foundConnectButton != null) {
+            foundConnectButton.setEnabled(true);
+            foundConnectButton.setText("连接");
+        }
+        scanPage.setVisibility(View.GONE);
+        foundPage.setVisibility(View.VISIBLE);
+        setStatus("发现设备 " + name);
     }
 
-    private LinearLayout createScanDeviceCard(ScanDevice device) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setBackground(roundedBackground(COLOR_SURFACE, 12f, COLOR_BORDER));
-        card.setPadding(dp(10), dp(10), dp(10), dp(10));
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        cardLp.bottomMargin = dp(8);
-        card.setLayoutParams(cardLp);
-
-        ImageView image = new ImageView(this);
-        image.setImageResource(R.drawable.ic_device_demo);
-        image.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        image.setBackground(roundedBackground(COLOR_PRIMARY_SOFT, 12f, 0));
-        image.setPadding(dp(4), dp(4), dp(4), dp(4));
-        LinearLayout.LayoutParams imageLp = new LinearLayout.LayoutParams(
-                dp(58), dp(58));
-        card.addView(image, imageLp);
-
-        LinearLayout info = new LinearLayout(this);
-        info.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        infoLp.leftMargin = dp(10);
-        infoLp.rightMargin = dp(6);
-        card.addView(info, infoLp);
-
-        TextView nameView = new TextView(this);
-        nameView.setText(device.name);
-        nameView.setTextSize(15);
-        nameView.setTypeface(Typeface.DEFAULT_BOLD);
-        nameView.setTextColor(COLOR_TEXT);
-        info.addView(nameView);
-
-        TextView addressView = new TextView(this);
-        addressView.setText("BLE: " + device.address);
-        addressView.setTextSize(12);
-        addressView.setTextColor(COLOR_MUTED);
-        info.addView(addressView);
-
-        TextView rssiView = new TextView(this);
-        rssiView.setText("信号 " + device.rssi + " dBm");
-        rssiView.setTextSize(11);
-        rssiView.setTextColor(COLOR_MUTED);
-        info.addView(rssiView);
-
-        Button connectButton = createButton("连接", BUTTON_PRIMARY,
-                v -> connectScannedDevice(device));
-        connectButton.setMinWidth(dp(72));
-        card.addView(connectButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        return card;
+    private void restartScanFromFound() {
+        if (foundConnectButton != null) {
+            foundConnectButton.setEnabled(true);
+            foundConnectButton.setText("连接");
+        }
+        pendingScanDevice = null;
+        showScanningPageAndStart();
     }
 
-    private void connectScannedDevice(ScanDevice device) {
+    private void connectFoundDevice() {
+        if (pendingScanDevice == null) {
+            return;
+        }
         if (!hasPermissions()) {
-            openScanAfterPermission = true;
+            pendingStartScan = true;
             requestPermissions(requiredPermissions(), REQ_PERMISSIONS);
             return;
         }
         if ((adapter == null) || !adapter.isEnabled()) {
+            if (foundStatusText != null) {
+                foundStatusText.setText("请先开启手机蓝牙");
+            }
             setStatus("请先开启手机蓝牙");
             return;
         }
-        bindDevice(device.name, device.address);
-        stopScan();
-        if (deviceScanDialog != null) {
-            deviceScanDialog.dismiss();
-        }
         cancelOtaReconnect();
+        stopScan();
+        final ScanDevice device = pendingScanDevice;
         try {
             target = adapter.getRemoteDevice(device.address);
         } catch (Exception e) {
             appendLog("select device failed: " + e);
-            setStatus("无法连接所选设备");
+            if (foundStatusText != null) {
+                foundStatusText.setText("无法连接所选设备");
+            }
             return;
         }
-        appendLog("scan select: " + device.name + " " + device.address
+        connectedDeviceName = device.name;
+        if (foundConnectButton != null) {
+            foundConnectButton.setEnabled(false);
+            foundConnectButton.setText("正在连接…");
+        }
+        if (foundStatusText != null) {
+            foundStatusText.setText("正在连接 " + device.name + "…");
+        }
+        appendLog("connect selected: " + device.name + " " + device.address
                 + " rssi=" + device.rssi);
         setStatus("正在连接 " + device.name + "...");
         connect();
@@ -1607,10 +1940,11 @@ public class MainActivity extends Activity {
 
     private void connect() {
         if (target == null) {
-            setStatus("请先添加并选择设备");
+            setStatus("请先搜索并选择设备");
             return;
         }
         if (!hasPermissions()) {
+            pendingStartScan = true;
             requestPermissions(requiredPermissions(), REQ_PERMISSIONS);
             return;
         }
@@ -1621,7 +1955,59 @@ public class MainActivity extends Activity {
             appendLog("connectGatt " + target.getAddress());
         } catch (SecurityException e) {
             setStatus("Connect permission denied");
+            if (foundConnectButton != null) {
+                foundConnectButton.setEnabled(true);
+                foundConnectButton.setText("连接");
+            }
         }
+    }
+
+    private void showConnectedPages() {
+        if (scanPage != null) {
+            scanPage.setVisibility(View.GONE);
+        }
+        if (foundPage != null) {
+            foundPage.setVisibility(View.GONE);
+        }
+        if (connectedContainer != null) {
+            connectedContainer.setVisibility(View.VISIBLE);
+        }
+        if (radarView != null) {
+            radarView.setScanning(false);
+        }
+        String name = (connectedDeviceName == null || connectedDeviceName.isEmpty())
+                ? DEVICE_NAME : connectedDeviceName;
+        if (deviceTitleView != null) {
+            deviceTitleView.setText(name);
+        }
+        if (connectedAddressView != null) {
+            connectedAddressView.setText("BLE: " + (connectedDeviceAddress == null
+                    ? "--" : connectedDeviceAddress));
+        }
+        if (connectedPager != null) {
+            connectedPager.setCurrentPage(0, false);
+        }
+        updatePageDots(0);
+    }
+
+    private void disconnectDevice() {
+        cancelOtaReconnect();
+        stopScan();
+        closeGatt();
+        setStatus("已断开连接");
+        showScanningPageAndStart();
+    }
+
+    private void rescanFromMenu() {
+        cancelOtaReconnect();
+        stopScan();
+        if (gatt != null) {
+            closeGatt();
+        }
+        pendingScanDevice = null;
+        hideOverlays();
+        setStatus("重新搜索设备...");
+        showScanningPageAndStart();
     }
 
     private void closeGatt() {
@@ -1690,7 +2076,6 @@ public class MainActivity extends Activity {
                 }
             });
         }
-        handler.post(this::refreshSavedDeviceList);
     }
 
     private void clearTitleFetch() {
@@ -1864,10 +2249,9 @@ public class MainActivity extends Activity {
         }
         SharedPreferences prefs = getSharedPreferences(DEVICE_PREFS_NAME, MODE_PRIVATE);
         prefs.edit().putString(DEVICE_KEY_PREFIX + address, record.toString()).apply();
-        handler.post(this::refreshSavedDeviceList);
     }
 
-    private void bindDevice(String name, String address) {
+    private void rememberDeviceName(String name, String address) {
         if ((address == null) || address.isEmpty()) {
             return;
         }
@@ -1879,55 +2263,9 @@ public class MainActivity extends Activity {
                         ? DEVICE_NAME : name.trim();
                 record.put("device_name", safeName);
             }
-            record.put("bound", true);
         } catch (Exception ignored) {
         }
         saveDeviceRecord(address, record);
-    }
-
-    private static String boundDeviceName(JSONObject record) {
-        String name = record.optString("device_name", "").trim();
-        return name.isEmpty() ? DEVICE_NAME : name;
-    }
-
-    private boolean isDeviceConnected(String address) {
-        return (connectedDeviceAddress != null) &&
-                connectedDeviceAddress.equalsIgnoreCase(address) &&
-                (gatt != null);
-    }
-
-    private void connectBoundDevice(String address, String name) {
-        if (!hasPermissions()) {
-            openScanAfterPermission = false;
-            requestPermissions(requiredPermissions(), REQ_PERMISSIONS);
-            return;
-        }
-        if ((adapter == null) || !adapter.isEnabled()) {
-            setStatus("请先开启手机蓝牙");
-            return;
-        }
-        cancelOtaReconnect();
-        stopScan();
-        if ((deviceScanDialog != null) && deviceScanDialog.isShowing()) {
-            deviceScanDialog.dismiss();
-        }
-        bindDevice(name, address);
-        try {
-            target = adapter.getRemoteDevice(address);
-        } catch (Exception e) {
-            appendLog("connect bound device failed: " + e);
-            setStatus("无法连接该设备");
-            return;
-        }
-        appendLog("connect bound device: " + address);
-        setStatus("正在连接 " + name + "...");
-        connect();
-    }
-
-    private void disconnectDevice() {
-        cancelOtaReconnect();
-        closeGatt();
-        setStatus("已断开连接");
     }
 
     private void persistDeviceConnection() {
@@ -1999,152 +2337,6 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
         }
         saveDeviceRecord(address, record);
-    }
-
-    private void refreshSavedDeviceList() {
-        if (boundDeviceContainer == null) {
-            return;
-        }
-        List<JSONObject> records = new ArrayList<>();
-        SharedPreferences prefs = getSharedPreferences(DEVICE_PREFS_NAME, MODE_PRIVATE);
-        for (Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
-            String key = entry.getKey();
-            if ((key == null) || !key.startsWith(DEVICE_KEY_PREFIX)) {
-                continue;
-            }
-            Object value = entry.getValue();
-            if (!(value instanceof String)) {
-                continue;
-            }
-            try {
-                JSONObject record = new JSONObject((String) value);
-                String address = record.optString("address",
-                        key.substring(DEVICE_KEY_PREFIX.length()));
-                if (address.isEmpty()) {
-                    continue;
-                }
-                record.put("address", address);
-                records.add(record);
-            } catch (Exception ignored) {
-            }
-        }
-        records.sort((a, b) -> Long.compare(b.optLong("last_seen", 0L),
-                a.optLong("last_seen", 0L)));
-
-        boundDeviceContainer.removeAllViews();
-        if (records.isEmpty()) {
-            LinearLayout emptyCard = new LinearLayout(this);
-            emptyCard.setOrientation(LinearLayout.VERTICAL);
-            emptyCard.setGravity(Gravity.CENTER);
-            emptyCard.setBackground(roundedBackground(COLOR_SURFACE, 16f, COLOR_BORDER));
-            emptyCard.setPadding(dp(18), dp(28), dp(18), dp(28));
-            LinearLayout.LayoutParams emptyLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            emptyLp.bottomMargin = dp(12);
-            boundDeviceContainer.addView(emptyCard, emptyLp);
-
-            TextView emptyText = new TextView(this);
-            emptyText.setText("还没有绑定设备\n点击右上角 “+” 扫描并添加 WordCard");
-            emptyText.setTextSize(13);
-            emptyText.setTextColor(COLOR_MUTED);
-            emptyText.setGravity(Gravity.CENTER);
-            emptyText.setLineSpacing(0f, 1.3f);
-            emptyCard.addView(emptyText);
-            return;
-        }
-        for (JSONObject record : records) {
-            boundDeviceContainer.addView(createBoundDeviceCard(record));
-        }
-    }
-
-    private LinearLayout createBoundDeviceCard(JSONObject record) {
-        final String address = record.optString("address", "?");
-        final String name = boundDeviceName(record);
-        final boolean connected = isDeviceConnected(address);
-
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundedBackground(connected ? COLOR_CARD : COLOR_SURFACE,
-                16f, connected ? COLOR_PRIMARY : COLOR_BORDER));
-        card.setPadding(dp(14), dp(14), dp(14), dp(12));
-        card.setElevation(dp(connected ? 2 : 0));
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        cardLp.bottomMargin = dp(12);
-
-        LinearLayout topRow = new LinearLayout(this);
-        topRow.setOrientation(LinearLayout.HORIZONTAL);
-        topRow.setGravity(Gravity.CENTER_VERTICAL);
-        card.addView(topRow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        ImageView image = new ImageView(this);
-        image.setImageResource(R.drawable.ic_device_demo);
-        image.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        image.setBackground(roundedBackground(connected ? COLOR_PRIMARY_SOFT
-                : 0xFFE5E7EB, 14f, 0));
-        image.setPadding(dp(6), dp(6), dp(6), dp(6));
-        if (connected) {
-            image.setAlpha(1f);
-            image.clearColorFilter();
-        } else {
-            image.setAlpha(0.55f);
-            ColorMatrix matrix = new ColorMatrix();
-            matrix.setSaturation(0f);
-            image.setColorFilter(new ColorMatrixColorFilter(matrix));
-        }
-        topRow.addView(image, new LinearLayout.LayoutParams(dp(68), dp(68)));
-
-        LinearLayout info = new LinearLayout(this);
-        info.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        infoLp.leftMargin = dp(12);
-        topRow.addView(info, infoLp);
-
-        TextView nameView = new TextView(this);
-        nameView.setText(name);
-        nameView.setTextSize(16);
-        nameView.setTypeface(Typeface.DEFAULT_BOLD);
-        nameView.setTextColor(connected ? COLOR_TEXT : COLOR_MUTED);
-        info.addView(nameView);
-
-        TextView addressView = new TextView(this);
-        addressView.setText("BLE: " + address);
-        addressView.setTextSize(12);
-        addressView.setTextColor(COLOR_MUTED);
-        LinearLayout.LayoutParams addressLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        addressLp.topMargin = dp(3);
-        info.addView(addressView, addressLp);
-
-        TextView statusView = new TextView(this);
-        statusView.setText(connected ? "● 已连接" : "○ 未连接");
-        statusView.setTextSize(12);
-        statusView.setTypeface(Typeface.DEFAULT_BOLD);
-        statusView.setTextColor(connected ? COLOR_PRIMARY : COLOR_MUTED);
-        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        statusLp.topMargin = dp(6);
-        info.addView(statusView, statusLp);
-
-        LinearLayout actions = addButtonRow(card);
-        if (connected) {
-            addRowButton(actions, "断开", BUTTON_SECONDARY, v -> disconnectDevice());
-        } else {
-            addRowButton(actions, "连接", BUTTON_PRIMARY,
-                    v -> connectBoundDevice(address, name));
-        }
-        addRowButton(actions, "设备管理", BUTTON_SECONDARY, v -> {
-            // Reserved for device management page.
-        });
-        card.setLayoutParams(cardLp);
-        return card;
     }
 
     private void updateProgressSummary(int count, int index, int mode, int familiar, int status) {
@@ -3929,6 +4121,24 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    @Override
+    public void onBackPressed() {
+        if ((debugOverlay != null) && (debugOverlay.getVisibility() == View.VISIBLE)) {
+            hideOverlays();
+            return;
+        }
+        if ((appUpdateOverlay != null) &&
+                (appUpdateOverlay.getVisibility() == View.VISIBLE)) {
+            hideOverlays();
+            return;
+        }
+        if ((drawerLayer != null) && (drawerLayer.getVisibility() == View.VISIBLE)) {
+            closeDrawer();
+            return;
+        }
+        super.onBackPressed();
     }
 
     private int getCurrentVersionCode() {
