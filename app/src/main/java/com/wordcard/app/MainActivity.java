@@ -20,6 +20,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -55,6 +56,8 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
@@ -67,6 +70,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.zip.CRC32;
 
 public class MainActivity extends Activity {
@@ -86,8 +91,13 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "1.5";
+    private static final String APP_VERSION = "1.6";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
+    private static final String PREFS_NAME = "wordcard_prefs";
+    private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
+    private static final String DEFAULT_CLOUD_BASE_URL = "http://192.168.1.40:8000";
+    private static final int CLOUD_HTTP_TIMEOUT_MS = 8000;
+    private static final int CLOUD_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
     private static final int MAX_TOTAL_WORDS = 8192;
     private static final int MAX_TOTAL_GLYPHS = 2048;
@@ -100,6 +110,7 @@ public class MainActivity extends Activity {
     private static final int MEDIA_PAGE_BYTES = (MEDIA_WIDTH * MEDIA_HEIGHT) / 8;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService cloudExecutor = Executors.newSingleThreadExecutor();
     private final ArrayDeque<BluetoothGattCharacteristic> descriptorQueue = new ArrayDeque<>();
     private final ArrayDeque<byte[]> commandQueue = new ArrayDeque<>();
     private boolean commandWriteInFlight;
@@ -119,6 +130,13 @@ public class MainActivity extends Activity {
     private TextView deviceSummaryView;
     private TextView bookSummaryView;
     private TextView storageSummaryView;
+    private EditText cloudUrlView;
+    private TextView cloudSummaryView;
+    private Spinner cloudBookSpinner;
+    private ArrayAdapter<String> cloudBookAdapter;
+    private final List<CloudBook> cloudBooks = new ArrayList<>();
+    private final List<String> cloudBookLabels = new ArrayList<>();
+    private boolean cloudBusy;
     private TextView otaSummaryView;
     private TextView logView;
     private ScrollView logScrollView;
@@ -216,6 +234,14 @@ public class MainActivity extends Activity {
         String title;
         int wordCount;
         byte[] data;
+    }
+
+    private static class CloudBook {
+        String id;
+        String title;
+        int wordCount;
+        long sizeBytes;
+        String downloadUrl;
     }
 
     private final ScanCallback scanCallback = new ScanCallback() {
@@ -504,6 +530,11 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         buildUi();
+        if (cloudUrlView != null) {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            cloudUrlView.setText(prefs.getString(PREF_CLOUD_BASE_URL,
+                    DEFAULT_CLOUD_BASE_URL));
+        }
         appendLog("app version " + APP_VERSION);
 
         BluetoothManager manager = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
@@ -519,6 +550,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         cancelOtaReconnect();
+        cloudExecutor.shutdownNow();
         handler.removeCallbacksAndMessages(null);
         stopScan();
         closeGatt();
@@ -621,6 +653,40 @@ public class MainActivity extends Activity {
         addHint(root, "JSON: {\"title\":\"词书标题\",\"words\":[{\"word\":\"apple\","
                 + "\"phonetic\":\"/ˈæpl/\",\"meaning\":\"n. 苹果\"}]}\n"
                 + "CSV: word,phonetic,meaning（首行可为表头，支持带引号字段）");
+
+        addSectionTitle(root, "云端词书");
+        cloudSummaryView = new TextView(this);
+        cloudSummaryView.setText("尚未获取云端词书");
+        cloudSummaryView.setTextSize(13);
+        cloudSummaryView.setTextColor(Color.rgb(70, 70, 70));
+        cloudSummaryView.setPadding(0, dp(2), 0, dp(4));
+        root.addView(cloudSummaryView);
+
+        cloudUrlView = new EditText(this);
+        cloudUrlView.setHint("云端地址，例如 http://192.168.1.40:8000");
+        cloudUrlView.setSingleLine(true);
+        cloudUrlView.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_URI);
+        root.addView(cloudUrlView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout cloudButtons = addRow(root);
+        addWeightedButton(cloudButtons, "刷新云端词书", v -> refreshCloudBooks());
+        addWeightedButton(cloudButtons, "下载到设备", v -> downloadSelectedCloudBook());
+
+        cloudBookSpinner = new Spinner(this);
+        cloudBookAdapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, cloudBookLabels);
+        cloudBookAdapter.setDropDownViewResource(
+                android.R.layout.simple_spinner_dropdown_item);
+        cloudBookSpinner.setAdapter(cloudBookAdapter);
+        root.addView(cloudBookSpinner, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        addHint(root, "云端无需登录，仅提供词书下载；学习进度和模式保存在手机本地，"
+                + "并按设备 BLE 地址区分。地址栏可随时改为局域网 IP、阿里云 IP 或后续域名。");
 
         addSectionTitle(root, "屏保设置");
         LinearLayout saverRow = new LinearLayout(this);
@@ -1153,7 +1219,7 @@ public class MainActivity extends Activity {
 
     private boolean isTransferBusy() {
         return (uploadState != UPLOAD_IDLE) || (mediaState != MEDIA_IDLE) ||
-                (otaState != OTA_IDLE) || (pendingUpload != null);
+                (otaState != OTA_IDLE) || (pendingUpload != null) || cloudBusy;
     }
 
     private void resetMediaState() {
@@ -2633,6 +2699,248 @@ public class MainActivity extends Activity {
             }
             return out.toByteArray();
         }
+    }
+
+    private String getCloudBaseUrl() {
+        String url = (cloudUrlView == null) ? "" : cloudUrlView.getText().toString().trim();
+        if (url.isEmpty()) {
+            url = DEFAULT_CLOUD_BASE_URL;
+        }
+        while (url.endsWith("/")) {
+            url = url.substring(0, url.length() - 1);
+        }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            setStatus("云端地址需以 http:// 或 https:// 开头");
+            return null;
+        }
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        prefs.edit().putString(PREF_CLOUD_BASE_URL, url).apply();
+        return url;
+    }
+
+    private static String resolveCloudUrl(String base, String path) {
+        if (path == null || path.isEmpty()) {
+            return base;
+        }
+        if (path.startsWith("http://") || path.startsWith("https://")) {
+            return path;
+        }
+        return base + (path.startsWith("/") ? path : ("/" + path));
+    }
+
+    private static byte[] readStreamBounded(InputStream input, int maxBytes)
+            throws Exception {
+        if (input == null) {
+            return new byte[0];
+        }
+        try (InputStream in = input) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            int total = 0;
+            while ((read = in.read(buffer)) > 0) {
+                total += read;
+                if (total > maxBytes) {
+                    throw new IllegalArgumentException("响应数据过大");
+                }
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private static byte[] httpGetBytes(String urlText, int maxBytes) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlText).openConnection();
+            conn.setConnectTimeout(CLOUD_HTTP_TIMEOUT_MS);
+            conn.setReadTimeout(CLOUD_HTTP_TIMEOUT_MS);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setUseCaches(false);
+            int code = conn.getResponseCode();
+            InputStream stream = (code >= 200 && code < 300)
+                    ? conn.getInputStream() : conn.getErrorStream();
+            byte[] body = readStreamBounded(stream, maxBytes);
+            if (code < 200 || code >= 300) {
+                String text = new String(body, StandardCharsets.UTF_8).trim();
+                if (text.length() > 160) {
+                    text = text.substring(0, 160);
+                }
+                throw new IllegalStateException("HTTP " + code
+                        + (text.isEmpty() ? "" : (": " + text)));
+            }
+            return body;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private static List<CloudBook> parseCloudBookList(String jsonText) throws Exception {
+        JSONObject root = new JSONObject(jsonText);
+        JSONArray array = root.optJSONArray("books");
+        if (array == null) {
+            throw new IllegalArgumentException("响应缺少 books 数组");
+        }
+        List<CloudBook> books = new ArrayList<>();
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject obj = array.optJSONObject(i);
+            if (obj == null) {
+                continue;
+            }
+            String id = obj.optString("id", "").trim();
+            if (id.isEmpty()) {
+                continue;
+            }
+            CloudBook book = new CloudBook();
+            book.id = id;
+            book.title = obj.optString("title", id).trim();
+            if (book.title.isEmpty()) {
+                book.title = id;
+            }
+            book.wordCount = obj.optInt("word_count", 0);
+            book.sizeBytes = obj.optLong("size_bytes", 0L);
+            String downloadUrl = obj.optString("download_url", "").trim();
+            book.downloadUrl = downloadUrl.isEmpty()
+                    ? ("/api/books/" + id) : downloadUrl;
+            books.add(book);
+        }
+        return books;
+    }
+
+    private void applyCloudBooks(List<CloudBook> books) {
+        cloudBooks.clear();
+        cloudBooks.addAll(books);
+        cloudBookLabels.clear();
+        for (CloudBook book : cloudBooks) {
+            cloudBookLabels.add(book.title + " · " + book.wordCount + " 词 · "
+                    + formatBytes(book.sizeBytes));
+        }
+        if (cloudBookLabels.isEmpty()) {
+            cloudBookLabels.add("云端暂无词书");
+        }
+        cloudBookAdapter.notifyDataSetChanged();
+        if (cloudBookSpinner != null) {
+            cloudBookSpinner.setSelection(0);
+        }
+        if (cloudBooks.isEmpty()) {
+            cloudSummaryView.setText("云端暂无词书");
+        } else {
+            cloudSummaryView.setText("云端共 " + cloudBooks.size() + " 本词书");
+        }
+        StringBuilder detail = new StringBuilder();
+        for (CloudBook book : cloudBooks) {
+            if (detail.length() > 0) {
+                detail.append(", ");
+            }
+            detail.append(book.id).append("=").append(book.wordCount).append("词");
+        }
+        appendLog("cloud books: " + (detail.length() == 0 ? "empty" : detail.toString()));
+        setStatus("云端词书列表已更新");
+    }
+
+    private void refreshCloudBooks() {
+        if (cloudBusy) {
+            setStatus("正在与云端通信，请稍候");
+            return;
+        }
+        final String base = getCloudBaseUrl();
+        if (base == null) {
+            return;
+        }
+        cloudBusy = true;
+        setStatus("正在获取云端词书列表...");
+        appendLog("cloud list: GET " + base + "/api/books");
+        cloudExecutor.execute(() -> {
+            try {
+                byte[] body = httpGetBytes(base + "/api/books", CLOUD_MAX_RESPONSE_BYTES);
+                final List<CloudBook> books = parseCloudBookList(
+                        new String(body, StandardCharsets.UTF_8));
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    cloudBusy = false;
+                    applyCloudBooks(books);
+                });
+            } catch (Exception e) {
+                final String message = (e.getMessage() != null)
+                        ? e.getMessage() : e.toString();
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    cloudBusy = false;
+                    appendLog("cloud list failed: " + message);
+                    setStatus("获取云端词书失败: " + message);
+                    if (cloudSummaryView != null) {
+                        cloudSummaryView.setText("云端获取失败: " + message);
+                    }
+                });
+            }
+        });
+    }
+
+    private void downloadSelectedCloudBook() {
+        if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
+            setStatus("请先连接设备");
+            return;
+        }
+        if (isTransferBusy()) {
+            setStatus("正在传输中，请稍候");
+            return;
+        }
+        if (cloudBooks.isEmpty()) {
+            setStatus("请先刷新云端词书列表");
+            return;
+        }
+        int position = cloudBookSpinner.getSelectedItemPosition();
+        if ((position < 0) || (position >= cloudBooks.size())) {
+            setStatus("请选择要下载的云端词书");
+            return;
+        }
+        final CloudBook selected = cloudBooks.get(position);
+        final String base = getCloudBaseUrl();
+        if (base == null) {
+            return;
+        }
+        final String url = resolveCloudUrl(base, selected.downloadUrl);
+        cloudBusy = true;
+        setStatus("正在下载云端词书: " + selected.title);
+        appendLog("cloud download: GET " + url);
+        cloudExecutor.execute(() -> {
+            try {
+                byte[] body = httpGetBytes(url, CLOUD_MAX_RESPONSE_BYTES);
+                String text = new String(body, StandardCharsets.UTF_8);
+                final ImportedBook book = parseJsonBook(text, selected.title);
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    cloudBusy = false;
+                    appendLog("cloud book ready: title=" + book.title
+                            + " words=" + book.words.size());
+                    if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
+                        setStatus("设备已断开，无法上传云端词书");
+                        return;
+                    }
+                    startBookUpload(book.title, book.words);
+                });
+            } catch (Exception e) {
+                final String message = (e.getMessage() != null)
+                        ? e.getMessage() : e.toString();
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    cloudBusy = false;
+                    appendLog("cloud download failed: " + message);
+                    setStatus("云端下载失败: " + message);
+                });
+            }
+        });
     }
 
     private static String firstJsonString(JSONObject obj, String... keys) {
