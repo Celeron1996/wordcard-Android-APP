@@ -104,7 +104,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.4";
+    private static final String APP_VERSION = "2.5";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -911,15 +911,10 @@ public class MainActivity extends Activity {
         // Page 0: device home (overview + OTA)
         LinearLayout devicePageRoot = createConnectedPage(connectedPager);
         {
-            LinearLayout pageHeader = new LinearLayout(this);
-            pageHeader.setOrientation(LinearLayout.HORIZONTAL);
-            pageHeader.setGravity(Gravity.CENTER_VERTICAL);
-            devicePageRoot.addView(pageHeader, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
-
-            View leftSpacer = new View(this);
-            pageHeader.addView(leftSpacer, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            FrameLayout pageHeader = new FrameLayout(this);
+            LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+            devicePageRoot.addView(pageHeader, headerLp);
 
             deviceTitleView = new TextView(this);
             deviceTitleView.setText("我的设备");
@@ -928,17 +923,27 @@ public class MainActivity extends Activity {
                     Typeface.BOLD_ITALIC));
             deviceTitleView.setTextColor(COLOR_TEXT);
             deviceTitleView.setGravity(Gravity.CENTER);
-            pageHeader.addView(deviceTitleView, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            deviceTitleView.setPadding(dp(96), 0, dp(96), 0);
+            FrameLayout.LayoutParams titleLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            titleLp.gravity = Gravity.CENTER;
+            pageHeader.addView(deviceTitleView, titleLp);
 
-            ImageView powerButton = new ImageView(this);
-            powerButton.setImageResource(R.drawable.ic_power);
-            powerButton.setColorFilter(COLOR_TEXT);
-            powerButton.setPadding(dp(10), dp(10), dp(10), dp(10));
-            powerButton.setBackground(roundedBackground(COLOR_CARD, 22f, COLOR_TEXT));
-            powerButton.setContentDescription("断开设备");
-            powerButton.setOnClickListener(v -> disconnectDevice());
-            pageHeader.addView(powerButton, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            TextView screensaverButton = new TextView(this);
+            screensaverButton.setText("进入屏保");
+            screensaverButton.setTextSize(13);
+            screensaverButton.setTypeface(Typeface.DEFAULT_BOLD);
+            screensaverButton.setTextColor(COLOR_PRIMARY);
+            screensaverButton.setGravity(Gravity.CENTER);
+            screensaverButton.setBackground(roundedBackground(COLOR_PRIMARY_SOFT, 18f, 0));
+            screensaverButton.setPadding(dp(14), dp(8), dp(14), dp(8));
+            screensaverButton.setOnClickListener(v -> writeCommand(new byte[]{0x06}));
+            FrameLayout.LayoutParams saverBtnLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            saverBtnLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+            pageHeader.addView(screensaverButton, saverBtnLp);
 
             ImageView hero = new ImageView(this);
             hero.setImageResource(R.drawable.ic_device_demo);
@@ -955,26 +960,22 @@ public class MainActivity extends Activity {
             connectedAddressView.setTextSize(12);
             connectedAddressView.setTextColor(COLOR_MUTED);
             connectedAddressView.setGravity(Gravity.CENTER);
-            devicePageRoot.addView(connectedAddressView, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
-
-            deviceSummaryView = createValueView("尚未连接");
-            deviceSummaryView.setTextSize(14);
-            deviceSummaryView.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams summaryLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams addressLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            summaryLp.topMargin = dp(8);
-            devicePageRoot.addView(deviceSummaryView, summaryLp);
+            addressLp.bottomMargin = dp(6);
+            devicePageRoot.addView(connectedAddressView, addressLp);
 
-            LinearLayout actionRow = addButtonRow(devicePageRoot);
-            addRowButton(actionRow, "刷新进度", BUTTON_SECONDARY,
+            LinearLayout progressCard = addCard(devicePageRoot);
+            addCardTitle(progressCard, "学习进度");
+            deviceSummaryView = createValueView("尚未连接");
+            deviceSummaryView.setTextSize(14);
+            progressCard.addView(deviceSummaryView);
+            LinearLayout progressRow = addButtonRow(progressCard);
+            addRowButton(progressRow, "刷新进度", BUTTON_SECONDARY,
                     v -> writeCommand(new byte[]{0x02}));
-            addRowButton(actionRow, "重置进度", BUTTON_DANGER,
+            addRowButton(progressRow, "重置进度", BUTTON_DANGER,
                     v -> writeCommand(new byte[]{0x04}));
-            addRowButton(actionRow, "进入屏保", BUTTON_SECONDARY,
-                    v -> writeCommand(new byte[]{0x06}));
 
             LinearLayout otaCard = addCard(devicePageRoot);
             addCardTitle(otaCard, "固件升级 (OTA)");
