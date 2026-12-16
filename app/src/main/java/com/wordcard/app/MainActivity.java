@@ -80,6 +80,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -107,7 +108,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.6";
+    private static final String APP_VERSION = "2.7";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -181,6 +182,17 @@ public class MainActivity extends Activity {
     private LinearLayout drawerPanel;
     private LinearLayout appUpdateOverlay;
     private LinearLayout debugOverlay;
+    private LinearLayout deviceBooksOverlay;
+    private LinearLayout deviceBookGridContainer;
+    private TextView deviceBooksEditHint;
+    private LinearLayout deviceBooksEditRow;
+    private Button deviceBooksDeleteButton;
+    private Button deviceBooksCancelButton;
+    private final Set<Integer> deviceBookSelectedIds = new LinkedHashSet<>();
+    private final List<Integer> pendingDeleteBookIds = new ArrayList<>();
+    private boolean deviceBookEditMode;
+    private boolean batchDeleting;
+    private int currentBatchDeleteId = -1;
     private ScanDevice pendingScanDevice;
     private boolean pendingStartScan;
     private String connectedDeviceAddress;
@@ -211,10 +223,7 @@ public class MainActivity extends Activity {
     private TextView logView;
     private ScrollView logScrollView;
     private EditText indexView;
-    private Spinner bookSpinner;
-    private ArrayAdapter<String> bookAdapter;
     private final List<Integer> bookIds = new ArrayList<>();
-    private final List<String> bookLabels = new ArrayList<>();
     private final Map<Integer, Integer> bookCounts = new HashMap<>();
     private final Map<Integer, String> bookTitles = new HashMap<>();
     private volatile boolean bookListLoaded;
@@ -996,7 +1005,7 @@ public class MainActivity extends Activity {
                     v -> writeCommand(new byte[]{0x18}));
         }
 
-        // Page 1: wordbooks (cloud wordbooks by category first, device management below)
+        // Page 1: cloud wordbooks by category
         LinearLayout booksPageRoot = createConnectedPage(connectedPager);
         {
             LinearLayout cloudHeader = new LinearLayout(this);
@@ -1013,6 +1022,18 @@ public class MainActivity extends Activity {
             cloudPageTitle.setTextColor(COLOR_TEXT);
             cloudHeader.addView(cloudPageTitle, new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            Button deviceBooksButton = createButton("设备词书", BUTTON_SECONDARY,
+                    v -> showDeviceBooksOverlay());
+            deviceBooksButton.setTextSize(12);
+            deviceBooksButton.setMinHeight(dp(38));
+            deviceBooksButton.setMinimumHeight(dp(38));
+            deviceBooksButton.setPadding(dp(12), dp(6), dp(12), dp(6));
+            LinearLayout.LayoutParams deviceBooksLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            deviceBooksLp.rightMargin = dp(6);
+            cloudHeader.addView(deviceBooksButton, deviceBooksLp);
 
             Button cloudRefreshButton = createButton("刷新", BUTTON_SECONDARY,
                     v -> refreshCloudBooks());
@@ -1039,74 +1060,6 @@ public class MainActivity extends Activity {
             booksPageRoot.addView(cloudCategoryContainer, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
-
-            LinearLayout settingsCard = addCard(booksPageRoot);
-            addCardTitle(settingsCard, "云端设置");
-            cloudUrlView = new EditText(this);
-            styleEditText(cloudUrlView, "云端地址，例如 http://192.168.1.40:8000",
-                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-            LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            urlLp.topMargin = dp(6);
-            settingsCard.addView(cloudUrlView, urlLp);
-            LinearLayout settingsRow = addButtonRow(settingsCard);
-            addRowButton(settingsRow, "保存并刷新云端词书", BUTTON_SECONDARY,
-                    v -> refreshCloudBooks());
-            addHint(settingsCard, "云端无需登录，仅提供词书下载；地址栏可改为局域网 IP、"
-                    + "阿里云 IP 或后续域名。点击词书封面即可下载到设备。");
-
-            LinearLayout deviceCard = addCard(booksPageRoot);
-            addCardTitle(deviceCard, "设备词书");
-            bookSummaryView = createValueView("连接后自动获取词书列表");
-            deviceCard.addView(bookSummaryView);
-            storageSummaryView = createValueView("存储空间：未知");
-            storageSummaryView.setTextSize(12);
-            storageSummaryView.setTextColor(COLOR_MUTED);
-            LinearLayout.LayoutParams storageLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            storageLp.topMargin = dp(2);
-            deviceCard.addView(storageSummaryView, storageLp);
-            addHint(deviceCard, "所有已下载词书会自动合并参与学习；支持大词书流式上传，"
-                    + "合并上限为 8192 词 / 2048 字形。");
-
-            LinearLayout row1 = addButtonRow(deviceCard);
-            addRowButton(row1, "下载示例词书", BUTTON_SECONDARY,
-                    v -> startDemoUpload());
-            addRowButton(row1, "导入 JSON", BUTTON_SECONDARY,
-                    v -> pickImportFile(true));
-
-            LinearLayout row2 = addButtonRow(deviceCard);
-            addRowButton(row2, "导入 CSV", BUTTON_SECONDARY,
-                    v -> pickImportFile(false));
-            addRowButton(row2, "刷新词书列表", BUTTON_SECONDARY,
-                    v -> requestBookList(0));
-
-            LinearLayout bookRow = new LinearLayout(this);
-            bookRow.setOrientation(LinearLayout.HORIZONTAL);
-            bookRow.setGravity(Gravity.CENTER_VERTICAL);
-            LinearLayout.LayoutParams bookRowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            bookRowLp.topMargin = dp(6);
-            deviceCard.addView(bookRow, bookRowLp);
-
-            bookSpinner = new Spinner(this);
-            bookAdapter = new ArrayAdapter<>(this,
-                    android.R.layout.simple_spinner_item, bookLabels);
-            bookAdapter.setDropDownViewResource(
-                    android.R.layout.simple_spinner_dropdown_item);
-            bookSpinner.setAdapter(bookAdapter);
-            LinearLayout.LayoutParams bookParams = new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            bookRow.addView(bookSpinner, bookParams);
-
-            addRowButton(bookRow, "删除所选词书", BUTTON_DANGER,
-                    v -> deleteSelectedBook());
-            addHint(deviceCard, "JSON 示例：{\"title\":\"词书标题\",\"words\":[{\"word\":\"apple\","
-                    + "\"phonetic\":\"/ˈæpl/\",\"meaning\":\"n. 苹果\"}]}\n"
-                    + "CSV：word,phonetic,meaning（首行可为表头）");
         }
 
         // Page 2: screensaver
@@ -1217,6 +1170,7 @@ public class MainActivity extends Activity {
         buildDrawerLayer(rootScreen);
         buildAppUpdateOverlay(rootScreen);
         buildDebugOverlay(rootScreen);
+        buildDeviceBooksOverlay(rootScreen);
     }
 
     private LinearLayout createConnectedPage(SwipePager pager) {
@@ -1473,6 +1427,21 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        LinearLayout serverCard = addCard(root);
+        addCardTitle(serverCard, "云端服务器地址");
+        cloudUrlView = new EditText(this);
+        styleEditText(cloudUrlView, "云端地址，例如 http://192.168.1.40:8000",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        LinearLayout.LayoutParams serverUrlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        serverUrlLp.topMargin = dp(6);
+        serverCard.addView(cloudUrlView, serverUrlLp);
+        LinearLayout serverRow = addButtonRow(serverCard);
+        addRowButton(serverRow, "保存云端地址", BUTTON_PRIMARY,
+                v -> saveCloudUrlOnly());
+        addHint(serverCard, "用于词书云下载和 APP 更新检查；修改后点击保存即可生效。");
+
         LinearLayout controlCard = addCard(root);
         addCardTitle(controlCard, "高级控制");
         LinearLayout readRow = addButtonRow(controlCard);
@@ -1519,6 +1488,359 @@ public class MainActivity extends Activity {
                 v -> logView.setText(""));
     }
 
+    private void buildDeviceBooksOverlay(FrameLayout rootScreen) {
+        deviceBooksOverlay = new LinearLayout(this);
+        deviceBooksOverlay.setOrientation(LinearLayout.VERTICAL);
+        deviceBooksOverlay.setBackgroundColor(COLOR_BG);
+        deviceBooksOverlay.setVisibility(View.GONE);
+        rootScreen.addView(deviceBooksOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        addOverlayHeader(deviceBooksOverlay, "设备词书");
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        deviceBooksOverlay.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(14), dp(16), dp(18));
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout importRow = addButtonRow(root);
+        addRowButton(importRow, "导入本地词书", BUTTON_PRIMARY,
+                v -> chooseLocalBookImport());
+        addRowButton(importRow, "刷新词书列表", BUTTON_SECONDARY,
+                v -> requestBookList(0));
+
+        LinearLayout sampleRow = addButtonRow(root);
+        addRowButton(sampleRow, "下载示例词书", BUTTON_SECONDARY,
+                v -> startDemoUpload());
+
+        LinearLayout summaryCard = addCard(root);
+        addCardTitle(summaryCard, "设备已存词书");
+        bookSummaryView = createValueView("连接后自动获取词书列表");
+        summaryCard.addView(bookSummaryView);
+        storageSummaryView = createValueView("存储空间：未知");
+        storageSummaryView.setTextSize(12);
+        storageSummaryView.setTextColor(COLOR_MUTED);
+        LinearLayout.LayoutParams storageLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        storageLp.topMargin = dp(2);
+        summaryCard.addView(storageSummaryView, storageLp);
+
+        deviceBooksEditHint = new TextView(this);
+        deviceBooksEditHint.setText("长按词书可进入编辑模式，勾选后批量删除");
+        deviceBooksEditHint.setTextSize(11);
+        deviceBooksEditHint.setTextColor(COLOR_MUTED);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = dp(6);
+        summaryCard.addView(deviceBooksEditHint, hintLp);
+
+        deviceBooksEditRow = new LinearLayout(this);
+        deviceBooksEditRow.setOrientation(LinearLayout.HORIZONTAL);
+        deviceBooksEditRow.setGravity(Gravity.CENTER_VERTICAL);
+        deviceBooksEditRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams editRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        editRowLp.topMargin = dp(6);
+        summaryCard.addView(deviceBooksEditRow, editRowLp);
+
+        deviceBooksCancelButton = createButton("取消", BUTTON_SECONDARY,
+                v -> exitDeviceBookEditMode());
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        cancelLp.leftMargin = dp(3);
+        cancelLp.rightMargin = dp(3);
+        deviceBooksEditRow.addView(deviceBooksCancelButton, cancelLp);
+
+        deviceBooksDeleteButton = createButton("删除所选 (0)", BUTTON_DANGER,
+                v -> startBatchDeleteSelected());
+        LinearLayout.LayoutParams deleteLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        deleteLp.leftMargin = dp(3);
+        deleteLp.rightMargin = dp(3);
+        deviceBooksEditRow.addView(deviceBooksDeleteButton, deleteLp);
+
+        LinearLayout gridCard = addCard(root);
+        addCardTitle(gridCard, "词书");
+        deviceBookGridContainer = new LinearLayout(this);
+        deviceBookGridContainer.setOrientation(LinearLayout.VERTICAL);
+        gridCard.addView(deviceBookGridContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void chooseLocalBookImport() {
+        new AlertDialog.Builder(this)
+                .setTitle("导入本地词书")
+                .setItems(new String[]{"导入 JSON 文件", "导入 CSV 文件"}, (dialog, which) -> {
+                    hideOverlays();
+                    pickImportFile(which == 0);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showDeviceBooksOverlay() {
+        if (deviceBooksOverlay == null) {
+            return;
+        }
+        if (appUpdateOverlay != null) {
+            appUpdateOverlay.setVisibility(View.GONE);
+        }
+        if (debugOverlay != null) {
+            debugOverlay.setVisibility(View.GONE);
+        }
+        deviceBookEditMode = false;
+        deviceBookSelectedIds.clear();
+        updateDeviceBooksEditUi();
+        deviceBooksOverlay.setVisibility(View.VISIBLE);
+        rebuildDeviceBookCards();
+        if ((gatt != null) && (cmdChar != null)) {
+            if (bookSummaryView != null) {
+                bookSummaryView.setText("正在读取设备词书...");
+            }
+            requestStorageInfo(false);
+            requestBookList(0);
+        } else if (bookSummaryView != null) {
+            bookSummaryView.setText("设备未连接");
+        }
+    }
+
+    private void rebuildDeviceBookCards() {
+        if (deviceBookGridContainer == null) {
+            return;
+        }
+        deviceBookGridContainer.removeAllViews();
+        if (bookIds.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("暂无设备词书，点击上方「导入本地词书」添加");
+            empty.setTextSize(13);
+            empty.setTextColor(COLOR_MUTED);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(12), dp(28), dp(12), dp(28));
+            deviceBookGridContainer.addView(empty, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            updateDeviceBooksEditUi();
+            return;
+        }
+        for (int i = 0; i < bookIds.size(); i += 3) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) {
+                rowLp.topMargin = dp(10);
+            }
+            deviceBookGridContainer.addView(row, rowLp);
+            for (int j = 0; j < 3; j++) {
+                LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                cellLp.leftMargin = dp(4);
+                cellLp.rightMargin = dp(4);
+                int index = i + j;
+                if (index < bookIds.size()) {
+                    int id = bookIds.get(index);
+                    String title = bookTitles.get(id);
+                    if ((title == null) || title.trim().isEmpty()) {
+                        title = "词书 #" + id;
+                    }
+                    int words = bookCounts.containsKey(id) ? bookCounts.get(id) : 0;
+                    row.addView(createDeviceBookCell(id, title, words), cellLp);
+                } else {
+                    View spacer = new View(this);
+                    row.addView(spacer, cellLp);
+                }
+            }
+        }
+        updateDeviceBooksEditUi();
+    }
+
+    private LinearLayout createDeviceBookCell(final int id, String title, int words) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setClickable(true);
+        cell.setOnClickListener(v -> {
+            if (batchDeleting) {
+                return;
+            }
+            if (deviceBookEditMode) {
+                if (deviceBookSelectedIds.contains(id)) {
+                    deviceBookSelectedIds.remove(id);
+                } else {
+                    deviceBookSelectedIds.add(id);
+                }
+                rebuildDeviceBookCards();
+            }
+        });
+        cell.setOnLongClickListener(v -> {
+            if (batchDeleting) {
+                return true;
+            }
+            if (!deviceBookEditMode) {
+                deviceBookEditMode = true;
+                deviceBookSelectedIds.clear();
+                updateDeviceBooksEditUi();
+                rebuildDeviceBookCards();
+            }
+            return true;
+        });
+
+        FrameLayout coverBox = new FrameLayout(this);
+        cell.addView(coverBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(132)));
+
+        TextView cover = new TextView(this);
+        cover.setText(title);
+        cover.setTextSize(13);
+        cover.setTypeface(Typeface.DEFAULT_BOLD);
+        cover.setTextColor(Color.WHITE);
+        cover.setGravity(Gravity.CENTER);
+        cover.setMaxLines(3);
+        cover.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        cover.setPadding(dp(8), dp(8), dp(8), dp(8));
+        int colorSeed = Math.floorMod(id * 31 + title.hashCode(), 8);
+        cover.setBackground(bookCoverBackground(colorSeed));
+        coverBox.addView(cover, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        CheckBox checkBox = new CheckBox(this);
+        checkBox.setChecked(deviceBookSelectedIds.contains(id));
+        checkBox.setClickable(false);
+        checkBox.setFocusable(false);
+        checkBox.setVisibility(deviceBookEditMode ? View.VISIBLE : View.GONE);
+        checkBox.setButtonTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+        checkBox.setBackground(roundedBackground(0x66000000, 6f, 0));
+        checkBox.setPadding(dp(2), dp(2), dp(2), dp(2));
+        FrameLayout.LayoutParams checkLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        checkLp.gravity = Gravity.END | Gravity.BOTTOM;
+        checkLp.setMargins(0, 0, dp(4), dp(4));
+        coverBox.addView(checkBox, checkLp);
+
+        TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextSize(12);
+        titleView.setTextColor(COLOR_TEXT);
+        titleView.setMaxLines(1);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.topMargin = dp(6);
+        cell.addView(titleView, titleLp);
+
+        TextView wordsView = new TextView(this);
+        wordsView.setText(words + " 词");
+        wordsView.setTextSize(10);
+        wordsView.setTextColor(COLOR_MUTED);
+        cell.addView(wordsView);
+        return cell;
+    }
+
+    private void updateDeviceBooksEditUi() {
+        if (deviceBooksEditRow != null) {
+            deviceBooksEditRow.setVisibility(
+                    (deviceBookEditMode && !batchDeleting) ? View.VISIBLE : View.GONE);
+        }
+        if (deviceBooksDeleteButton != null) {
+            int count = deviceBookSelectedIds.size();
+            deviceBooksDeleteButton.setText("删除所选 (" + count + ")");
+            boolean enabled = (count > 0) && !batchDeleting;
+            deviceBooksDeleteButton.setEnabled(enabled);
+            deviceBooksDeleteButton.setAlpha(enabled ? 1f : 0.5f);
+        }
+        if (deviceBooksCancelButton != null) {
+            deviceBooksCancelButton.setEnabled(!batchDeleting);
+        }
+        if (deviceBooksEditHint != null) {
+            if (batchDeleting) {
+                deviceBooksEditHint.setText("正在批量删除所选词书...");
+            } else if (deviceBookEditMode) {
+                deviceBooksEditHint.setText("请勾选要删除的词书，然后点击“删除所选”");
+            } else {
+                deviceBooksEditHint.setText("长按词书可进入编辑模式，勾选后批量删除");
+            }
+        }
+    }
+
+    private void exitDeviceBookEditMode() {
+        if (batchDeleting) {
+            return;
+        }
+        deviceBookEditMode = false;
+        deviceBookSelectedIds.clear();
+        updateDeviceBooksEditUi();
+        rebuildDeviceBookCards();
+    }
+
+    private void startBatchDeleteSelected() {
+        if (batchDeleting || deviceBookSelectedIds.isEmpty()) {
+            return;
+        }
+        List<Integer> ids = new ArrayList<>();
+        for (Integer id : bookIds) {
+            if (deviceBookSelectedIds.contains(id)) {
+                ids.add(id);
+            }
+        }
+        if (ids.isEmpty()) {
+            return;
+        }
+        pendingDeleteBookIds.clear();
+        pendingDeleteBookIds.addAll(ids);
+        deviceBookSelectedIds.clear();
+        deviceBookEditMode = false;
+        batchDeleting = true;
+        updateDeviceBooksEditUi();
+        rebuildDeviceBookCards();
+        appendLog("batch delete start count=" + ids.size());
+        sendNextBatchDelete();
+    }
+
+    private void sendNextBatchDelete() {
+        if (!batchDeleting) {
+            return;
+        }
+        if (pendingDeleteBookIds.isEmpty()) {
+            batchDeleting = false;
+            currentBatchDeleteId = -1;
+            updateDeviceBooksEditUi();
+            appendLog("batch delete complete");
+            setStatus("所选词书已删除");
+            requestStorageInfo(false);
+            requestBookList(0);
+            return;
+        }
+        currentBatchDeleteId = pendingDeleteBookIds.remove(0);
+        appendLog("batch delete book id " + currentBatchDeleteId
+                + " remaining=" + pendingDeleteBookIds.size());
+        setStatus("正在删除词书...");
+        int id = currentBatchDeleteId;
+        writeCommand(new byte[]{0x15, (byte) (id & 0xFF),
+                (byte) ((id >> 8) & 0xFF)});
+    }
+
+    private void saveCloudUrlOnly() {
+        String url = getCloudBaseUrl();
+        if (url != null) {
+            appendLog("cloud base url saved: " + url);
+            setStatus("云端地址已保存");
+        }
+    }
+
     private void openDrawer() {
         if (drawerLayer == null) {
             return;
@@ -1553,6 +1875,9 @@ public class MainActivity extends Activity {
         if (debugOverlay != null) {
             debugOverlay.setVisibility(View.GONE);
         }
+        if (deviceBooksOverlay != null) {
+            deviceBooksOverlay.setVisibility(View.GONE);
+        }
         if (appUpdateOverlay != null) {
             appUpdateOverlay.setVisibility(View.VISIBLE);
         }
@@ -1561,6 +1886,9 @@ public class MainActivity extends Activity {
     private void showDebugOverlay() {
         if (appUpdateOverlay != null) {
             appUpdateOverlay.setVisibility(View.GONE);
+        }
+        if (deviceBooksOverlay != null) {
+            deviceBooksOverlay.setVisibility(View.GONE);
         }
         if (debugOverlay != null) {
             debugOverlay.setVisibility(View.VISIBLE);
@@ -1573,6 +1901,9 @@ public class MainActivity extends Activity {
         }
         if (debugOverlay != null) {
             debugOverlay.setVisibility(View.GONE);
+        }
+        if (deviceBooksOverlay != null) {
+            deviceBooksOverlay.setVisibility(View.GONE);
         }
     }
 
@@ -2092,25 +2423,29 @@ public class MainActivity extends Activity {
         bookTitles.clear();
         bookCounts.clear();
         bookIds.clear();
-        bookLabels.clear();
-        if (bookAdapter != null) {
-            runOnUiThread(() -> {
-                bookLabels.add("暂无词书");
-                bookAdapter.notifyDataSetChanged();
-                if (bookSummaryView != null) {
-                    bookSummaryView.setText("连接后自动获取词书列表");
-                }
-                if (storageSummaryView != null) {
-                    storageSummaryView.setText("存储空间：未知");
-                }
-                if (deviceSummaryView != null) {
-                    deviceSummaryView.setText("尚未连接");
-                }
-                if (otaSummaryView != null) {
-                    otaSummaryView.setText("设备固件：未连接");
-                }
-            });
-        }
+        runOnUiThread(() -> {
+            if (bookSummaryView != null) {
+                bookSummaryView.setText("连接后自动获取词书列表");
+            }
+            if (storageSummaryView != null) {
+                storageSummaryView.setText("存储空间：未知");
+            }
+            if (deviceSummaryView != null) {
+                deviceSummaryView.setText("尚未连接");
+            }
+            if (otaSummaryView != null) {
+                otaSummaryView.setText("设备固件：未连接");
+            }
+            if (deviceBooksOverlay != null) {
+                deviceBooksOverlay.setVisibility(View.GONE);
+            }
+            deviceBookEditMode = false;
+            deviceBookSelectedIds.clear();
+            pendingDeleteBookIds.clear();
+            batchDeleting = false;
+            currentBatchDeleteId = -1;
+            rebuildDeviceBookCards();
+        });
     }
 
     private void clearTitleFetch() {
@@ -3042,37 +3377,6 @@ public class MainActivity extends Activity {
                 (byte) (offset & 0xFF), (byte) ((offset >> 8) & 0xFF)});
     }
 
-    private void deleteSelectedBook() {
-        if ((gatt == null) || (cmdChar == null)) {
-            setStatus("Not connected");
-            return;
-        }
-        if (isTransferBusy()) {
-            setStatus("正在传输中，请稍候");
-            return;
-        }
-        if (!bookListLoaded) {
-            setStatus("请先获取词书列表");
-            return;
-        }
-        if (bookIds.isEmpty()) {
-            setStatus("没有可删除的词书");
-            return;
-        }
-        int position = bookSpinner.getSelectedItemPosition();
-        if ((position < 0) || (position >= bookIds.size())) {
-            setStatus("请选择要删除的词书");
-            return;
-        }
-        int id = bookIds.get(position);
-        bookListLoaded = false;
-        clearTitleFetch();
-        appendLog("delete book id " + id);
-        setStatus("正在删除词书...");
-        writeCommand(new byte[]{0x15, (byte) (id & 0xFF),
-                (byte) ((id >> 8) & 0xFF)});
-    }
-
     private void handleResponse(byte[] value) {
         if ((value == null) || (value.length < 2)) {
             return;
@@ -3169,6 +3473,29 @@ public class MainActivity extends Activity {
         }
 
         if (command == 0x95) {
+            if (batchDeleting) {
+                if (status == 0) {
+                    final int deletedId = currentBatchDeleteId;
+                    appendLog("book delete complete id=" + deletedId);
+                    runOnUiThread(() -> {
+                        bookIds.remove(Integer.valueOf(deletedId));
+                        bookCounts.remove(deletedId);
+                        bookTitles.remove(deletedId);
+                        rebuildDeviceBookCards();
+                    });
+                    handler.postDelayed(this::sendNextBatchDelete, 100);
+                } else {
+                    appendLog("book delete rejected id=" + currentBatchDeleteId
+                            + " status=" + status);
+                    setStatus("批量删除失败");
+                    batchDeleting = false;
+                    pendingDeleteBookIds.clear();
+                    currentBatchDeleteId = -1;
+                    runOnUiThread(this::updateDeviceBooksEditUi);
+                    requestBookList(0);
+                }
+                return;
+            }
             if (status == 0) {
                 appendLog("book delete complete");
                 setStatus("词书已删除");
@@ -3393,20 +3720,15 @@ public class MainActivity extends Activity {
         bookCounts.clear();
         bookCounts.putAll(pageBookCounts);
         bookTitles.clear();
-        bookLabels.clear();
         StringBuilder summary = new StringBuilder();
         int totalWords = 0;
         for (int id : bookIds) {
             int words = bookCounts.containsKey(id) ? bookCounts.get(id) : 0;
             totalWords += words;
-            bookLabels.add("词书 #" + id + " · " + words + " 词");
             if (summary.length() > 0) {
                 summary.append(", ");
             }
             summary.append("id ").append(id).append("=").append(words).append("词");
-        }
-        if (bookLabels.isEmpty()) {
-            bookLabels.add("暂无词书");
         }
         bookListLoaded = true;
         final int bookCount = bookIds.size();
@@ -3414,11 +3736,12 @@ public class MainActivity extends Activity {
         persistDeviceBooks(bookCount, totalWordCount);
         final String listSummary = summary.toString();
         runOnUiThread(() -> {
-            bookAdapter.notifyDataSetChanged();
-            bookSpinner.setSelection(0);
-            bookSummaryView.setText(bookCount == 0
-                    ? "暂无已下载词书"
-                    : ("共 " + bookCount + " 本词书 · 合计 " + totalWordCount + " 词"));
+            rebuildDeviceBookCards();
+            if (bookSummaryView != null) {
+                bookSummaryView.setText(bookCount == 0
+                        ? "暂无设备词书"
+                        : ("共 " + bookCount + " 本词书 · 合计 " + totalWordCount + " 词"));
+            }
             setStatus(bookCount == 0 ? "没有已下载的词书" : "词书列表已更新");
         });
         appendLog("book list total=" + total
@@ -3503,30 +3826,9 @@ public class MainActivity extends Activity {
             bookTitles.put(slot, title);
             appendLog("book title id " + slot + ": "
                     + (title.isEmpty() ? "(无标题)" : title));
-            runOnUiThread(this::updateBookLabels);
+            runOnUiThread(this::rebuildDeviceBookCards);
         }
         requestNextTitle();
-    }
-
-    private void updateBookLabels() {
-        List<String> labels = new ArrayList<>();
-        for (int id : bookIds) {
-            String title = bookTitles.containsKey(id) ? bookTitles.get(id) : "";
-            String prefix = (title != null && !title.isEmpty())
-                    ? title : ("词书 #" + id);
-            int words = bookCounts.containsKey(id) ? bookCounts.get(id) : 0;
-            labels.add(prefix + " · " + words + " 词");
-        }
-        if (labels.isEmpty()) {
-            labels.add("暂无词书");
-        }
-        int selection = bookSpinner.getSelectedItemPosition();
-        bookLabels.clear();
-        bookLabels.addAll(labels);
-        bookAdapter.notifyDataSetChanged();
-        if (selection >= 0) {
-            bookSpinner.setSelection(Math.min(selection, bookLabels.size() - 1));
-        }
     }
 
     private void sendNextUploadChunk() {
@@ -4321,6 +4623,11 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if ((deviceBooksOverlay != null) &&
+                (deviceBooksOverlay.getVisibility() == View.VISIBLE)) {
+            hideOverlays();
+            return;
+        }
         if ((debugOverlay != null) && (debugOverlay.getVisibility() == View.VISIBLE)) {
             hideOverlays();
             return;
