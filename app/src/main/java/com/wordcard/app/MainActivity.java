@@ -3,6 +3,7 @@ package com.wordcard.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.DownloadManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
@@ -31,6 +32,8 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -46,6 +49,7 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
@@ -100,7 +104,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.0";
+    private static final String APP_VERSION = "2.1";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -154,14 +158,15 @@ public class MainActivity extends Activity {
     private boolean scanning;
     private TextView statusView;
     private TextView deviceSummaryView;
-    private TextView savedDeviceSummaryView;
-    private Spinner savedDeviceSpinner;
-    private ArrayAdapter<String> savedDeviceAdapter;
-    private TextView savedDeviceDetailView;
-    private final List<JSONObject> savedDeviceRecords = new ArrayList<>();
-    private final List<String> savedDeviceAddresses = new ArrayList<>();
-    private final List<String> savedDeviceLabels = new ArrayList<>();
-    private boolean savedSpinnerUpdating;
+    private LinearLayout boundDeviceContainer;
+    private String connectedDeviceAddress;
+    private Dialog deviceScanDialog;
+    private TextView scanDialogStatusView;
+    private LinearLayout scanResultContainer;
+    private final List<ScanDevice> scanDevices = new ArrayList<>();
+    private final Map<String, ScanDevice> scanDeviceByAddress = new HashMap<>();
+    private boolean openScanAfterPermission;
+    private int scanGeneration;
     private TextView bookSummaryView;
     private TextView storageSummaryView;
     private EditText cloudUrlView;
@@ -302,7 +307,13 @@ public class MainActivity extends Activity {
         String downloadUrl;
     }
 
-    private final ScanCallback scanCallback = new ScanCallback() {
+    private static class ScanDevice {
+        String name;
+        String address;
+        int rssi;
+    }
+
+    private final ScanCallback deviceScanCallback = new ScanCallback() {
         @Override
         public void onScanResult(int callbackType, ScanResult result) {
             ScanRecord record = result.getScanRecord();
@@ -313,19 +324,32 @@ public class MainActivity extends Activity {
                 } catch (SecurityException ignored) {
                 }
             }
-            if (DEVICE_NAME.equals(name)) {
-                target = result.getDevice();
-                stopScan();
-                setStatus("Found " + DEVICE_NAME + " " + target.getAddress() + ", connecting...");
-                appendLog("scan: " + target.getAddress() + " rssi=" + result.getRssi());
-                handler.post(MainActivity.this::connect);
+            if (name == null || name.trim().isEmpty()) {
+                return;
             }
+            final String deviceName = name.trim();
+            if (!deviceName.toLowerCase(Locale.ROOT).contains("wordcard")) {
+                return;
+            }
+            final String address;
+            try {
+                address = result.getDevice().getAddress();
+            } catch (SecurityException e) {
+                return;
+            }
+            final int rssi = result.getRssi();
+            handler.post(() -> addOrUpdateScanDevice(deviceName, address, rssi));
         }
 
         @Override
         public void onScanFailed(int errorCode) {
-            scanning = false;
-            setStatus("Scan failed: " + errorCode);
+            handler.post(() -> {
+                scanning = false;
+                if (scanDialogStatusView != null) {
+                    scanDialogStatusView.setText("扫描失败: " + errorCode);
+                }
+                setStatus("扫描失败: " + errorCode);
+            });
         }
     };
 
@@ -345,7 +369,19 @@ public class MainActivity extends Activity {
                 currentMtu = 23;
                 servicesRequested = true;
                 updateOtaSummary(true);
+                String address = null;
+                String deviceName = null;
+                try {
+                    address = g.getDevice().getAddress();
+                    deviceName = g.getDevice().getName();
+                } catch (Exception ignored) {
+                }
+                connectedDeviceAddress = address;
+                if (address != null) {
+                    bindDevice(deviceName, address);
+                }
                 persistDeviceConnection();
+                handler.post(MainActivity.this::refreshSavedDeviceList);
                 try {
                     g.discoverServices();
                 } catch (SecurityException e) {
@@ -730,17 +766,50 @@ public class MainActivity extends Activity {
         // ---------------- Device tab ----------------
         LinearLayout deviceRoot = roots[0];
         {
-            LinearLayout card = addCard(deviceRoot);
-            addCardTitle(card, "连接设备");
-            addHint(card, "扫描并连接附近的 WordCard 设备");
-            LinearLayout row = addButtonRow(card);
-            addRowButton(row, "扫描并连接", BUTTON_PRIMARY, v -> startScan());
-            addRowButton(row, "重新连接", BUTTON_SECONDARY, v -> connect());
-            addRowButton(row, "断开", BUTTON_SECONDARY, v -> {
-                cancelOtaReconnect();
-                closeGatt();
-            });
+            LinearLayout deviceHeaderRow = new LinearLayout(this);
+            deviceHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
+            deviceHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams headerRowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            headerRowLp.bottomMargin = dp(10);
+            deviceRoot.addView(deviceHeaderRow, headerRowLp);
+
+            LinearLayout headerTextCol = new LinearLayout(this);
+            headerTextCol.setOrientation(LinearLayout.VERTICAL);
+            deviceHeaderRow.addView(headerTextCol, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView devicePageTitle = new TextView(this);
+            devicePageTitle.setText("我的设备");
+            devicePageTitle.setTextSize(20);
+            devicePageTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            devicePageTitle.setTextColor(COLOR_TEXT);
+            headerTextCol.addView(devicePageTitle);
+
+            TextView devicePageHint = new TextView(this);
+            devicePageHint.setText("已绑定的 WordCard 设备");
+            devicePageHint.setTextSize(12);
+            devicePageHint.setTextColor(COLOR_MUTED);
+            headerTextCol.addView(devicePageHint);
+
+            TextView addDeviceButton = new TextView(this);
+            addDeviceButton.setText("+");
+            addDeviceButton.setTextSize(26);
+            addDeviceButton.setTypeface(Typeface.DEFAULT_BOLD);
+            addDeviceButton.setTextColor(Color.WHITE);
+            addDeviceButton.setGravity(Gravity.CENTER);
+            addDeviceButton.setBackground(roundedBackground(COLOR_PRIMARY, 22f, 0));
+            addDeviceButton.setElevation(dp(2));
+            addDeviceButton.setOnClickListener(v -> openDeviceScanDialog());
+            LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+            deviceHeaderRow.addView(addDeviceButton, addLp);
         }
+        boundDeviceContainer = new LinearLayout(this);
+        boundDeviceContainer.setOrientation(LinearLayout.VERTICAL);
+        deviceRoot.addView(boundDeviceContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         {
             LinearLayout card = addCard(deviceRoot);
             addCardTitle(card, "当前学习状态");
@@ -753,62 +822,6 @@ public class MainActivity extends Activity {
                     v -> writeCommand(new byte[]{0x04}));
             addRowButton(row, "进入屏保", BUTTON_SECONDARY,
                     v -> writeCommand(new byte[]{0x06}));
-        }
-        {
-            LinearLayout card = addCard(deviceRoot);
-            addCardTitle(card, "本机设备记录");
-            savedDeviceSummaryView = createValueView("本机暂无设备记录");
-            savedDeviceSummaryView.setTextSize(12);
-            savedDeviceSummaryView.setTextColor(COLOR_MUTED);
-            card.addView(savedDeviceSummaryView);
-
-            savedDeviceSpinner = new Spinner(this);
-            savedDeviceAdapter = new ArrayAdapter<>(this,
-                    android.R.layout.simple_spinner_item, savedDeviceLabels);
-            savedDeviceAdapter.setDropDownViewResource(
-                    android.R.layout.simple_spinner_dropdown_item);
-            savedDeviceSpinner.setAdapter(savedDeviceAdapter);
-            savedDeviceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-                @Override
-                public void onItemSelected(AdapterView<?> parent, View view,
-                                           int position, long id) {
-                    if (!savedSpinnerUpdating) {
-                        updateSavedDeviceDetail();
-                    }
-                }
-
-                @Override
-                public void onNothingSelected(AdapterView<?> parent) {
-                    updateSavedDeviceDetail();
-                }
-            });
-            LinearLayout.LayoutParams spinnerLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            spinnerLp.topMargin = dp(6);
-            card.addView(savedDeviceSpinner, spinnerLp);
-
-            savedDeviceDetailView = new TextView(this);
-            savedDeviceDetailView.setText("连接一台 WordCard 后会自动在本机保存该设备的数据；"
-                    + "不同设备按 BLE 地址区分。");
-            savedDeviceDetailView.setTextSize(12);
-            savedDeviceDetailView.setTextColor(COLOR_TEXT);
-            savedDeviceDetailView.setLineSpacing(0f, 1.2f);
-            savedDeviceDetailView.setBackground(roundedBackground(COLOR_SURFACE, 10f, 0));
-            savedDeviceDetailView.setPadding(dp(12), dp(10), dp(12), dp(10));
-            LinearLayout.LayoutParams detailLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            detailLp.topMargin = dp(8);
-            card.addView(savedDeviceDetailView, detailLp);
-
-            LinearLayout row = addButtonRow(card);
-            addRowButton(row, "刷新本机记录", BUTTON_SECONDARY,
-                    v -> refreshSavedDeviceList());
-            addRowButton(row, "删除所选记录", BUTTON_DANGER,
-                    v -> deleteSelectedDeviceRecord());
-            addHint(card, "每台设备最近一次的数据按 BLE MAC 地址保存在本机，不上传云端，"
-                    + "也不会下发覆盖设备进度。");
         }
 
         // ---------------- Books tab ----------------
@@ -1280,54 +1293,321 @@ public class MainActivity extends Activity {
                 all &= result == PackageManager.PERMISSION_GRANTED;
             }
             setStatus(all ? "Ready" : "BLE permissions denied");
+            if (all && openScanAfterPermission) {
+                openScanAfterPermission = false;
+                handler.post(this::openDeviceScanDialog);
+            } else if (!all) {
+                openScanAfterPermission = false;
+            }
         }
     }
 
     private void startScan() {
+        openDeviceScanDialog();
+    }
+
+    private void openDeviceScanDialog() {
         if (!hasPermissions()) {
+            openScanAfterPermission = true;
             requestPermissions(requiredPermissions(), REQ_PERMISSIONS);
             return;
         }
-        if (adapter == null || !adapter.isEnabled()) {
-            setStatus("Bluetooth is off");
+        if ((adapter == null) || !adapter.isEnabled()) {
+            setStatus("请先开启手机蓝牙");
             return;
         }
-        if (scanning) {
+        if ((deviceScanDialog != null) && deviceScanDialog.isShowing()) {
             return;
         }
+        scanDevices.clear();
+        scanDeviceByAddress.clear();
+        scanResultContainer = null;
+        scanDialogStatusView = null;
+
+        deviceScanDialog = new Dialog(this);
+        deviceScanDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setBackground(roundedBackground(COLOR_CARD, 18f, 0));
+        container.setPadding(dp(16), dp(16), dp(16), dp(14));
+
+        LinearLayout dialogHeader = new LinearLayout(this);
+        dialogHeader.setOrientation(LinearLayout.HORIZONTAL);
+        dialogHeader.setGravity(Gravity.CENTER_VERTICAL);
+        container.addView(dialogHeader, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView dialogTitle = new TextView(this);
+        dialogTitle.setText("扫描并添加设备");
+        dialogTitle.setTextSize(18);
+        dialogTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        dialogTitle.setTextColor(COLOR_TEXT);
+        dialogHeader.addView(dialogTitle, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView closeText = new TextView(this);
+        closeText.setText("关闭");
+        closeText.setTextSize(13);
+        closeText.setTextColor(COLOR_PRIMARY);
+        closeText.setPadding(dp(10), dp(4), dp(2), dp(4));
+        closeText.setOnClickListener(v -> {
+            if (deviceScanDialog != null) {
+                deviceScanDialog.dismiss();
+            }
+        });
+        dialogHeader.addView(closeText);
+
+        scanDialogStatusView = new TextView(this);
+        scanDialogStatusView.setText("正在扫描附近的 WordCard 设备...");
+        scanDialogStatusView.setTextSize(12);
+        scanDialogStatusView.setTextColor(COLOR_MUTED);
+        LinearLayout.LayoutParams scanStatusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        scanStatusLp.topMargin = dp(4);
+        container.addView(scanDialogStatusView, scanStatusLp);
+
+        ScrollView resultScroll = new ScrollView(this);
+        resultScroll.setFillViewport(false);
+        scanResultContainer = new LinearLayout(this);
+        scanResultContainer.setOrientation(LinearLayout.VERTICAL);
+        resultScroll.addView(scanResultContainer, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams resultLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(360));
+        resultLp.topMargin = dp(8);
+        container.addView(resultScroll, resultLp);
+
+        LinearLayout dialogButtons = addButtonRow(container);
+        addRowButton(dialogButtons, "重新扫描", BUTTON_SECONDARY,
+                v -> startDeviceScan());
+        addRowButton(dialogButtons, "关闭", BUTTON_PRIMARY,
+                v -> {
+                    if (deviceScanDialog != null) {
+                        deviceScanDialog.dismiss();
+                    }
+                });
+
+        deviceScanDialog.setContentView(container);
+        deviceScanDialog.setOnDismissListener(d -> {
+            stopScan();
+            deviceScanDialog = null;
+            scanResultContainer = null;
+            scanDialogStatusView = null;
+        });
+        deviceScanDialog.show();
+        Window window = deviceScanDialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
+            lp.copyFrom(window.getAttributes());
+            lp.width = (int) (getResources().getDisplayMetrics().widthPixels * 0.9f);
+            lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            window.setAttributes(lp);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.setDimAmount(0.35f);
+        }
+        startDeviceScan();
+    }
+
+    private void startDeviceScan() {
+        if (!hasPermissions()) {
+            return;
+        }
+        if ((adapter == null) || !adapter.isEnabled()) {
+            if (scanDialogStatusView != null) {
+                scanDialogStatusView.setText("请先开启手机蓝牙");
+            }
+            return;
+        }
+        stopScan();
         scanner = adapter.getBluetoothLeScanner();
         if (scanner == null) {
-            setStatus("BLE scanner unavailable");
+            if (scanDialogStatusView != null) {
+                scanDialogStatusView.setText("蓝牙扫描不可用");
+            }
             return;
         }
-        cancelOtaReconnect();
-        closeGatt();
-        target = null;
+        scanDevices.clear();
+        scanDeviceByAddress.clear();
+        rebuildScanResultCards();
+        if (scanDialogStatusView != null) {
+            scanDialogStatusView.setText("正在扫描附近的 WordCard 设备...");
+        }
         scanning = true;
-        setStatus("Scanning for WordCard...");
+        final int generation = ++scanGeneration;
         try {
-            scanner.startScan(scanCallback);
-            handler.postDelayed(this::stopScan, 8000);
+            scanner.startScan(deviceScanCallback);
+            appendLog("scan dialog start");
+            handler.postDelayed(() -> {
+                if ((generation == scanGeneration) && scanning) {
+                    stopScan();
+                    if ((deviceScanDialog != null) && deviceScanDialog.isShowing()
+                            && (scanDialogStatusView != null)) {
+                        scanDialogStatusView.setText(scanDevices.isEmpty()
+                                ? "未发现设备，可点击“重新扫描”"
+                                : ("扫描完成，发现 " + scanDevices.size() + " 台设备"));
+                    }
+                }
+            }, 12000);
         } catch (SecurityException e) {
             scanning = false;
-            setStatus("Scan permission denied");
+            if (scanDialogStatusView != null) {
+                scanDialogStatusView.setText("扫描权限被拒绝");
+            }
         }
     }
 
     private void stopScan() {
-        if (!scanning || scanner == null) {
+        scanGeneration++;
+        if (!scanning || (scanner == null)) {
+            scanning = false;
             return;
         }
         scanning = false;
         try {
-            scanner.stopScan(scanCallback);
+            scanner.stopScan(deviceScanCallback);
         } catch (SecurityException ignored) {
         }
     }
 
+    private void addOrUpdateScanDevice(String name, String address, int rssi) {
+        if ((deviceScanDialog == null) || !deviceScanDialog.isShowing()) {
+            return;
+        }
+        ScanDevice device = scanDeviceByAddress.get(address);
+        if (device == null) {
+            device = new ScanDevice();
+            device.address = address;
+            device.name = name;
+            device.rssi = rssi;
+            scanDeviceByAddress.put(address, device);
+            scanDevices.add(device);
+        } else {
+            device.name = name;
+            device.rssi = rssi;
+        }
+        scanDevices.sort((a, b) -> Integer.compare(b.rssi, a.rssi));
+        rebuildScanResultCards();
+        if (scanDialogStatusView != null) {
+            scanDialogStatusView.setText("已发现 " + scanDevices.size()
+                    + " 台设备，点击“连接”绑定并连接");
+        }
+    }
+
+    private void rebuildScanResultCards() {
+        if (scanResultContainer == null) {
+            return;
+        }
+        scanResultContainer.removeAllViews();
+        if (scanDevices.isEmpty()) {
+            TextView hint = new TextView(this);
+            hint.setText("正在搜索附近设备...");
+            hint.setTextSize(13);
+            hint.setTextColor(COLOR_MUTED);
+            hint.setGravity(Gravity.CENTER);
+            hint.setPadding(0, dp(32), 0, dp(32));
+            scanResultContainer.addView(hint, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+        for (ScanDevice device : scanDevices) {
+            scanResultContainer.addView(createScanDeviceCard(device));
+        }
+    }
+
+    private LinearLayout createScanDeviceCard(ScanDevice device) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setBackground(roundedBackground(COLOR_SURFACE, 12f, COLOR_BORDER));
+        card.setPadding(dp(10), dp(10), dp(10), dp(10));
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.bottomMargin = dp(8);
+        card.setLayoutParams(cardLp);
+
+        ImageView image = new ImageView(this);
+        image.setImageResource(R.drawable.ic_device_demo);
+        image.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        image.setBackground(roundedBackground(COLOR_PRIMARY_SOFT, 12f, 0));
+        image.setPadding(dp(4), dp(4), dp(4), dp(4));
+        LinearLayout.LayoutParams imageLp = new LinearLayout.LayoutParams(
+                dp(58), dp(58));
+        card.addView(image, imageLp);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        infoLp.leftMargin = dp(10);
+        infoLp.rightMargin = dp(6);
+        card.addView(info, infoLp);
+
+        TextView nameView = new TextView(this);
+        nameView.setText(device.name);
+        nameView.setTextSize(15);
+        nameView.setTypeface(Typeface.DEFAULT_BOLD);
+        nameView.setTextColor(COLOR_TEXT);
+        info.addView(nameView);
+
+        TextView addressView = new TextView(this);
+        addressView.setText("BLE: " + device.address);
+        addressView.setTextSize(12);
+        addressView.setTextColor(COLOR_MUTED);
+        info.addView(addressView);
+
+        TextView rssiView = new TextView(this);
+        rssiView.setText("信号 " + device.rssi + " dBm");
+        rssiView.setTextSize(11);
+        rssiView.setTextColor(COLOR_MUTED);
+        info.addView(rssiView);
+
+        Button connectButton = createButton("连接", BUTTON_PRIMARY,
+                v -> connectScannedDevice(device));
+        connectButton.setMinWidth(dp(72));
+        card.addView(connectButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return card;
+    }
+
+    private void connectScannedDevice(ScanDevice device) {
+        if (!hasPermissions()) {
+            openScanAfterPermission = true;
+            requestPermissions(requiredPermissions(), REQ_PERMISSIONS);
+            return;
+        }
+        if ((adapter == null) || !adapter.isEnabled()) {
+            setStatus("请先开启手机蓝牙");
+            return;
+        }
+        bindDevice(device.name, device.address);
+        stopScan();
+        if (deviceScanDialog != null) {
+            deviceScanDialog.dismiss();
+        }
+        cancelOtaReconnect();
+        try {
+            target = adapter.getRemoteDevice(device.address);
+        } catch (Exception e) {
+            appendLog("select device failed: " + e);
+            setStatus("无法连接所选设备");
+            return;
+        }
+        appendLog("scan select: " + device.name + " " + device.address
+                + " rssi=" + device.rssi);
+        setStatus("正在连接 " + device.name + "...");
+        connect();
+    }
+
     private void connect() {
         if (target == null) {
-            setStatus("请先扫描 WordCard");
+            setStatus("请先添加并选择设备");
             return;
         }
         if (!hasPermissions()) {
@@ -1335,8 +1615,8 @@ public class MainActivity extends Activity {
             return;
         }
         closeGatt();
-        setStatus("Connecting to " + target.getAddress() + "...");
         try {
+            setStatus("Connecting to " + target.getAddress() + "...");
             gatt = target.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
             appendLog("connectGatt " + target.getAddress());
         } catch (SecurityException e) {
@@ -1345,6 +1625,7 @@ public class MainActivity extends Activity {
     }
 
     private void closeGatt() {
+        connectedDeviceAddress = null;
         if (gatt != null) {
             try {
                 gatt.disconnect();
@@ -1409,6 +1690,7 @@ public class MainActivity extends Activity {
                 }
             });
         }
+        handler.post(this::refreshSavedDeviceList);
     }
 
     private void clearTitleFetch() {
@@ -1542,6 +1824,9 @@ public class MainActivity extends Activity {
     }
 
     private String currentDeviceAddress() {
+        if ((connectedDeviceAddress != null) && !connectedDeviceAddress.isEmpty()) {
+            return connectedDeviceAddress;
+        }
         if (gatt != null) {
             try {
                 BluetoothDevice device = gatt.getDevice();
@@ -1580,6 +1865,69 @@ public class MainActivity extends Activity {
         SharedPreferences prefs = getSharedPreferences(DEVICE_PREFS_NAME, MODE_PRIVATE);
         prefs.edit().putString(DEVICE_KEY_PREFIX + address, record.toString()).apply();
         handler.post(this::refreshSavedDeviceList);
+    }
+
+    private void bindDevice(String name, String address) {
+        if ((address == null) || address.isEmpty()) {
+            return;
+        }
+        JSONObject record = loadDeviceRecord(address);
+        try {
+            String currentName = record.optString("device_name", "").trim();
+            if (currentName.isEmpty()) {
+                String safeName = (name == null || name.trim().isEmpty())
+                        ? DEVICE_NAME : name.trim();
+                record.put("device_name", safeName);
+            }
+            record.put("bound", true);
+        } catch (Exception ignored) {
+        }
+        saveDeviceRecord(address, record);
+    }
+
+    private static String boundDeviceName(JSONObject record) {
+        String name = record.optString("device_name", "").trim();
+        return name.isEmpty() ? DEVICE_NAME : name;
+    }
+
+    private boolean isDeviceConnected(String address) {
+        return (connectedDeviceAddress != null) &&
+                connectedDeviceAddress.equalsIgnoreCase(address) &&
+                (gatt != null);
+    }
+
+    private void connectBoundDevice(String address, String name) {
+        if (!hasPermissions()) {
+            openScanAfterPermission = false;
+            requestPermissions(requiredPermissions(), REQ_PERMISSIONS);
+            return;
+        }
+        if ((adapter == null) || !adapter.isEnabled()) {
+            setStatus("请先开启手机蓝牙");
+            return;
+        }
+        cancelOtaReconnect();
+        stopScan();
+        if ((deviceScanDialog != null) && deviceScanDialog.isShowing()) {
+            deviceScanDialog.dismiss();
+        }
+        bindDevice(name, address);
+        try {
+            target = adapter.getRemoteDevice(address);
+        } catch (Exception e) {
+            appendLog("connect bound device failed: " + e);
+            setStatus("无法连接该设备");
+            return;
+        }
+        appendLog("connect bound device: " + address);
+        setStatus("正在连接 " + name + "...");
+        connect();
+    }
+
+    private void disconnectDevice() {
+        cancelOtaReconnect();
+        closeGatt();
+        setStatus("已断开连接");
     }
 
     private void persistDeviceConnection() {
@@ -1654,18 +2002,9 @@ public class MainActivity extends Activity {
     }
 
     private void refreshSavedDeviceList() {
-        if ((savedDeviceSpinner == null) || (savedDeviceAdapter == null)) {
+        if (boundDeviceContainer == null) {
             return;
         }
-        String selectedAddress = null;
-        int oldPosition = savedDeviceSpinner.getSelectedItemPosition();
-        if ((oldPosition >= 0) && (oldPosition < savedDeviceAddresses.size())) {
-            selectedAddress = savedDeviceAddresses.get(oldPosition);
-        }
-        if (selectedAddress == null) {
-            selectedAddress = currentDeviceAddress();
-        }
-
         List<JSONObject> records = new ArrayList<>();
         SharedPreferences prefs = getSharedPreferences(DEVICE_PREFS_NAME, MODE_PRIVATE);
         for (Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
@@ -1692,120 +2031,120 @@ public class MainActivity extends Activity {
         records.sort((a, b) -> Long.compare(b.optLong("last_seen", 0L),
                 a.optLong("last_seen", 0L)));
 
-        savedDeviceRecords.clear();
-        savedDeviceRecords.addAll(records);
-        savedDeviceAddresses.clear();
-        savedDeviceLabels.clear();
-        for (JSONObject record : savedDeviceRecords) {
-            String address = record.optString("address", "?");
-            String fw = record.optString("fw_version", "");
-            int count = record.optInt("word_count", 0);
-            int index = record.optInt("index", 0);
-            int shown = (count > 0) ? Math.min(index + 1, count) : 0;
-            StringBuilder label = new StringBuilder(address);
-            if (!fw.isEmpty()) {
-                label.append(" · v").append(fw);
-            }
-            if (count > 0) {
-                label.append(" · ").append(count).append("词 当前").append(shown)
-                        .append(" · ").append(modeName(record.optInt("mode", 0)))
-                        .append(" · 熟悉").append(record.optInt("familiar", 0));
-            } else {
-                label.append(" · 暂无进度");
-            }
-            savedDeviceAddresses.add(address);
-            savedDeviceLabels.add(label.toString());
+        boundDeviceContainer.removeAllViews();
+        if (records.isEmpty()) {
+            LinearLayout emptyCard = new LinearLayout(this);
+            emptyCard.setOrientation(LinearLayout.VERTICAL);
+            emptyCard.setGravity(Gravity.CENTER);
+            emptyCard.setBackground(roundedBackground(COLOR_SURFACE, 16f, COLOR_BORDER));
+            emptyCard.setPadding(dp(18), dp(28), dp(18), dp(28));
+            LinearLayout.LayoutParams emptyLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            emptyLp.bottomMargin = dp(12);
+            boundDeviceContainer.addView(emptyCard, emptyLp);
+
+            TextView emptyText = new TextView(this);
+            emptyText.setText("还没有绑定设备\n点击右上角 “+” 扫描并添加 WordCard");
+            emptyText.setTextSize(13);
+            emptyText.setTextColor(COLOR_MUTED);
+            emptyText.setGravity(Gravity.CENTER);
+            emptyText.setLineSpacing(0f, 1.3f);
+            emptyCard.addView(emptyText);
+            return;
         }
-        if (savedDeviceLabels.isEmpty()) {
-            savedDeviceLabels.add("暂无设备记录");
+        for (JSONObject record : records) {
+            boundDeviceContainer.addView(createBoundDeviceCard(record));
         }
-        int selection = 0;
-        if (selectedAddress != null) {
-            int found = savedDeviceAddresses.indexOf(selectedAddress);
-            if (found >= 0) {
-                selection = found;
-            }
-        }
-        savedSpinnerUpdating = true;
-        savedDeviceAdapter.notifyDataSetChanged();
-        savedDeviceSpinner.setSelection(selection);
-        savedSpinnerUpdating = false;
-        if (savedDeviceSummaryView != null) {
-            savedDeviceSummaryView.setText(savedDeviceRecords.isEmpty()
-                    ? "本机暂无设备记录"
-                    : ("本机已记录 " + savedDeviceRecords.size()
-                    + " 台设备（按 BLE 地址区分）"));
-        }
-        updateSavedDeviceDetail();
     }
 
-    private void updateSavedDeviceDetail() {
-        if (savedDeviceDetailView == null) {
-            return;
-        }
-        int position = (savedDeviceSpinner == null)
-                ? -1 : savedDeviceSpinner.getSelectedItemPosition();
-        if (savedDeviceRecords.isEmpty() || (position < 0) ||
-                (position >= savedDeviceRecords.size())) {
-            savedDeviceDetailView.setText("连接一台 WordCard 后会自动在本机保存该设备的数据；"
-                    + "不同设备按 BLE 地址区分。");
-            return;
-        }
-        JSONObject record = savedDeviceRecords.get(position);
-        StringBuilder builder = new StringBuilder();
-        builder.append("BLE 地址：").append(record.optString("address", "?"));
-        String fw = record.optString("fw_version", "");
-        builder.append("\n固件：").append(fw.isEmpty() ? "未知" : ("v" + fw));
-        int otaMax = record.optInt("ota_max", 0);
-        if (otaMax > 0) {
-            builder.append(" · OTA 最大 ").append(formatBytes(otaMax));
-        }
-        int count = record.optInt("word_count", 0);
-        int index = record.optInt("index", 0);
-        int shown = (count > 0) ? Math.min(index + 1, count) : 0;
-        builder.append("\n进度：").append(count).append(" 词 · 当前 ")
-                .append(shown).append("/").append(count)
-                .append(" · 熟悉 ").append(record.optInt("familiar", 0))
-                .append(" · ").append(modeName(record.optInt("mode", 0)));
-        int status = record.optInt("status", 0);
-        if ((status & 0x01) != 0) {
-            builder.append(" · 屏保中");
-        }
-        int bookCount = record.optInt("book_count", -1);
-        if (bookCount >= 0) {
-            builder.append("\n词书：").append(bookCount).append(" 本 · 合计 ")
-                    .append(record.optInt("book_words", 0)).append(" 词");
-        }
-        long total = record.optLong("storage_total", 0L);
-        if (total > 0L) {
-            builder.append("\n存储：可用 ")
-                    .append(formatBytes(record.optLong("storage_free", 0L)))
-                    .append(" / 总计 ").append(formatBytes(total));
-        }
-        long lastSeen = record.optLong("last_seen", 0L);
-        if (lastSeen > 0L) {
-            builder.append("\n最后同步：").append(
-                    deviceTimeFormat.format(new Date(lastSeen)));
-        }
-        savedDeviceDetailView.setText(builder.toString());
-    }
+    private LinearLayout createBoundDeviceCard(JSONObject record) {
+        final String address = record.optString("address", "?");
+        final String name = boundDeviceName(record);
+        final boolean connected = isDeviceConnected(address);
 
-    private void deleteSelectedDeviceRecord() {
-        if ((savedDeviceSpinner == null) || savedDeviceAddresses.isEmpty()) {
-            setStatus("没有可删除的本机设备记录");
-            return;
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(roundedBackground(connected ? COLOR_CARD : COLOR_SURFACE,
+                16f, connected ? COLOR_PRIMARY : COLOR_BORDER));
+        card.setPadding(dp(14), dp(14), dp(14), dp(12));
+        card.setElevation(dp(connected ? 2 : 0));
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.bottomMargin = dp(12);
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(topRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        ImageView image = new ImageView(this);
+        image.setImageResource(R.drawable.ic_device_demo);
+        image.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        image.setBackground(roundedBackground(connected ? COLOR_PRIMARY_SOFT
+                : 0xFFE5E7EB, 14f, 0));
+        image.setPadding(dp(6), dp(6), dp(6), dp(6));
+        if (connected) {
+            image.setAlpha(1f);
+            image.clearColorFilter();
+        } else {
+            image.setAlpha(0.55f);
+            ColorMatrix matrix = new ColorMatrix();
+            matrix.setSaturation(0f);
+            image.setColorFilter(new ColorMatrixColorFilter(matrix));
         }
-        int position = savedDeviceSpinner.getSelectedItemPosition();
-        if ((position < 0) || (position >= savedDeviceAddresses.size())) {
-            setStatus("请选择要删除的设备记录");
-            return;
+        topRow.addView(image, new LinearLayout.LayoutParams(dp(68), dp(68)));
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        infoLp.leftMargin = dp(12);
+        topRow.addView(info, infoLp);
+
+        TextView nameView = new TextView(this);
+        nameView.setText(name);
+        nameView.setTextSize(16);
+        nameView.setTypeface(Typeface.DEFAULT_BOLD);
+        nameView.setTextColor(connected ? COLOR_TEXT : COLOR_MUTED);
+        info.addView(nameView);
+
+        TextView addressView = new TextView(this);
+        addressView.setText("BLE: " + address);
+        addressView.setTextSize(12);
+        addressView.setTextColor(COLOR_MUTED);
+        LinearLayout.LayoutParams addressLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        addressLp.topMargin = dp(3);
+        info.addView(addressView, addressLp);
+
+        TextView statusView = new TextView(this);
+        statusView.setText(connected ? "● 已连接" : "○ 未连接");
+        statusView.setTextSize(12);
+        statusView.setTypeface(Typeface.DEFAULT_BOLD);
+        statusView.setTextColor(connected ? COLOR_PRIMARY : COLOR_MUTED);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.topMargin = dp(6);
+        info.addView(statusView, statusLp);
+
+        LinearLayout actions = addButtonRow(card);
+        if (connected) {
+            addRowButton(actions, "断开", BUTTON_SECONDARY, v -> disconnectDevice());
+        } else {
+            addRowButton(actions, "连接", BUTTON_PRIMARY,
+                    v -> connectBoundDevice(address, name));
         }
-        String address = savedDeviceAddresses.get(position);
-        SharedPreferences prefs = getSharedPreferences(DEVICE_PREFS_NAME, MODE_PRIVATE);
-        prefs.edit().remove(DEVICE_KEY_PREFIX + address).apply();
-        appendLog("device record removed: " + address);
-        setStatus("已删除本机设备记录");
-        refreshSavedDeviceList();
+        addRowButton(actions, "设备管理", BUTTON_SECONDARY, v -> {
+            // Reserved for device management page.
+        });
+        card.setLayoutParams(cardLp);
+        return card;
     }
 
     private void updateProgressSummary(int count, int index, int mode, int familiar, int status) {

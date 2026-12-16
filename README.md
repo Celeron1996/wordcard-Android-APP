@@ -7,9 +7,13 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - Build: Android Studio / Gradle 9.1.0 / AGP 9.0.1
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
 
-## 功能（v2.0 商用化界面）
+## 功能（v2.1 商用化界面）
 
 - 商用化界面（v2.0）：顶部品牌栏 + 状态胶囊，底部四 Tab（设备 / 词书 / 屏保 / 更多），卡片式分组布局，统一配色和圆角按钮；原始日志与 Read Info/Progress、标记熟悉等调试工具收起到「更多 → 调试与日志」默认折叠面板
+- 设备管理页（v2.1）：
+  - 设备 Tab 右上角「+」打开扫描弹窗，自动扫描附近名称包含 WordCard 的设备；结果以卡片展示（demo 设备图、设备名称、BLE 地址、信号、连接按钮），扫描只展示不自动连接，点击连接才绑定并连接对应设备
+  - 设备 Tab 由已绑定设备卡片组成，数据来自本机 `wordcard_devices`（按 BLE 地址区分）；已连接卡片高亮白底+蓝框+彩色设备图，已绑定未连接卡片灰底+灰色设备图
+  - 每个绑定设备卡片包含：设备图、设备名称、BLE 地址、连接状态、连接/断开按钮、「设备管理」按钮（v2.1 先占位无动作）
 - 扫描并自动连接 `WordCard`，发现自定义服务并订阅 Response / Progress 通知
 - 连接后自动刷新设备状态、屏保配置、固件版本（`GET_FW_VERSION 0x18`）和词书列表，实时显示词数、进度、熟悉数、模式
 - 词书管理：
@@ -68,7 +72,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - 高级/调试控制（默认折叠）：读取 Info / Progress 特征、标记/取消熟悉指定词
 - 命令写入改为串行队列 + GATT 忙自动重试，避免在通知回调中紧接着写命令时偶发 `writeCharacteristic=false` 导致上传卡住
 - 日志框支持 Copy log / Clear log，每行带时间戳，日志区独立上下滚动
-- 固件版本号 `APP_VERSION = "2.0"`，`versionCode = 20`
+- 固件版本号 `APP_VERSION = "2.1"`，`versionCode = 21`
 - 修复 OTA 后自动重连：等待旧连接真正断开（设备重启后由 Android 触发 DISCONNECTED）后再延迟重连，避免在旧连接监督超时前关闭/重建 GATT 导致重复连接回调和 `status=8` 超时；自动重连失败时最多重试 3 次，仍失败则提示手动“扫描并连接”
 - 连接期间保持屏幕常亮并请求高优先级连接
 
