@@ -7,7 +7,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - Build: Android Studio / Gradle 9.1.0 / AGP 9.0.1
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
 
-## 功能（v2.7 参考视频交互改版）
+## 功能（v2.8 参考视频交互改版）
 
 - 商用化界面（v2.0）：顶部品牌栏 + 状态胶囊，底部四 Tab（设备 / 词书 / 屏保 / 更多），卡片式分组布局，统一配色和圆角按钮；原始日志与 Read Info/Progress、标记熟悉等调试工具收起到「更多 → 调试与日志」默认折叠面板
 - 参考视频改版（v2.2；v2.3 修复连接后页面切换线程问题；v2.4 修复抽屉容器布局导致选项面板不可见）：
@@ -23,7 +23,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
 - 扫描并自动连接 `WordCard`，发现自定义服务并订阅 Response / Progress 通知
 - 连接后自动刷新设备状态、屏保配置、固件版本（`GET_FW_VERSION 0x18`）和词书列表，实时显示词数、进度、熟悉数、模式
 - 词书管理：
-  - 下载内置 8 词示例词书（带标题）
+  - 已移除设备词书页的「下载示例词书」按钮及代码内置示例词书，词书统一来自云端或本地导入
   - 导入 JSON / CSV 词书文件并下载到设备（自动生成 16×16 中文字形；已取消单本
     32 词 / 256 字形 / 16 KB 限制，支持大词书流式上传；当前固件上限总词数 8192、
     不同字形 2048，单词/音标/释义按字节上限 63/63/255 自动截断）
@@ -37,7 +37,7 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
   - 适配新协议：Progress/Info 版本 2（词数/序号/熟悉数均为 u16），词书列表每条
     16 位 ID + 16 位词数（每页最多 3 条）
 - 云端词书（v1.6 新增，当前对接本机 FastAPI mock 后端，见 `..\backend`）：
-  - 无需账号/登录；云端地址输入框可编辑并保存到 SharedPreferences，默认
+  - 无需账号/登录；云端地址输入框位于抽屉「调试与日志」页面，可编辑并保存到 SharedPreferences，默认
     `http://192.168.1.40:8000`，后续直接改为阿里云 IP 或域名，无需重编译
   - 「刷新云端词书」：`GET /api/books` 获取云端词书列表（标题/词数/大小）
   - 「下载到设备」：下载所选词书 JSON `GET /api/books/{id}`，复用 JSON 导入流程生成
@@ -76,9 +76,13 @@ Minimal Android BLE test app for the WordCard nRF52832 firmware.
     旧版固件不支持时自动降级忽略
   - 升级失败、断开或设备拒绝时自动提示并发送 `OTA_ABORT(0x32)`，不影响旧固件运行
 - 高级/调试控制（默认折叠）：读取 Info / Progress 特征、标记/取消熟悉指定词
+- 按钮交互（v2.8）：
+  - 所有按钮统一为带边框的高对比样式（主按钮深蓝边框、次按钮白底+深灰边框、危险按钮红边框、屏保入口浅蓝+蓝边框）；DrawActivity 涂鸦画板按钮同步统一
+  - 点击时带缩放回弹动效（抽屉菜单项、返回图标、分页圆点、词书卡片也有按压缩放反馈）
+  - 涉及 BLE 通信的按钮（连接、进入屏保、刷新/重置进度、读取固件版本、OTA 升级、设置/读取屏保、上传屏保、恢复默认、设备词书刷新、导入本地词书、批量删除、调试 Info/Progress/熟悉标记）在通信期间隐藏文字并在按钮中间显示动态加载圆圈，同时禁止再次点击；收到设备响应或超时后恢复，避免短时间重复触发 BLE 通信
 - 命令写入改为串行队列 + GATT 忙自动重试，避免在通知回调中紧接着写命令时偶发 `writeCharacteristic=false` 导致上传卡住
 - 日志框支持 Copy log / Clear log，每行带时间戳，日志区独立上下滚动
-- 固件版本号 `APP_VERSION = "2.7"`，`versionCode = 27`
+- 固件版本号 `APP_VERSION = "2.8"`，`versionCode = 28`
 - 修复 OTA 后自动重连：等待旧连接真正断开（设备重启后由 Android 触发 DISCONNECTED）后再延迟重连，避免在旧连接监督超时前关闭/重建 GATT 导致重复连接回调和 `status=8` 超时；自动重连失败时最多重试 3 次，仍失败则提示手动“扫描并连接”
 - 连接期间保持屏幕常亮并请求高优先级连接
 

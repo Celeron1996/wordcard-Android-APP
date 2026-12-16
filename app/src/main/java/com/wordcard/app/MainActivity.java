@@ -47,13 +47,14 @@ import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.animation.OvershootInterpolator;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
-import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -108,7 +109,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.7";
+    private static final String APP_VERSION = "2.8";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -127,9 +128,27 @@ public class MainActivity extends Activity {
     private static final int COLOR_DANGER = 0xFFDC2626;
     private static final int COLOR_DANGER_SOFT = 0xFFFEF2F2;
     private static final int COLOR_DANGER_BORDER = 0xFFFECACA;
-    private static final int BUTTON_PRIMARY = 0;
-    private static final int BUTTON_SECONDARY = 1;
-    private static final int BUTTON_DANGER = 2;
+    private static final int BUTTON_PRIMARY = LoadingButton.STYLE_PRIMARY;
+    private static final int BUTTON_SECONDARY = LoadingButton.STYLE_SECONDARY;
+    private static final int BUTTON_DANGER = LoadingButton.STYLE_DANGER;
+    private static final int BUTTON_SOFT = LoadingButton.STYLE_SOFT;
+    private static final int BLE_ACTION_NONE = 0;
+    private static final int BLE_ACTION_REFRESH_PROGRESS = 1;
+    private static final int BLE_ACTION_RESET_PROGRESS = 2;
+    private static final int BLE_ACTION_FW_VERSION = 3;
+    private static final int BLE_ACTION_ENTER_SCREENSAVER = 4;
+    private static final int BLE_ACTION_SET_SCREENSAVER = 5;
+    private static final int BLE_ACTION_GET_SCREENSAVER = 6;
+    private static final int BLE_ACTION_UPLOAD_SCREENSAVER = 7;
+    private static final int BLE_ACTION_DELETE_SCREENSAVER = 8;
+    private static final int BLE_ACTION_READ_INFO = 9;
+    private static final int BLE_ACTION_READ_PROGRESS = 10;
+    private static final int BLE_ACTION_FAMILIAR = 11;
+    private static final int BLE_ACTION_BOOK_REFRESH = 12;
+    private static final int BLE_ACTION_BOOK_UPLOAD = 13;
+    private static final int BLE_ACTION_BOOK_DELETE = 14;
+    private static final int BLE_ACTION_OTA = 15;
+    private static final int BLE_ACTION_CONNECT = 16;
     private static final int CLOUD_HTTP_TIMEOUT_MS = 8000;
     private static final int CLOUD_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
@@ -144,6 +163,9 @@ public class MainActivity extends Activity {
     private static final int MEDIA_PAGE_BYTES = (MEDIA_WIDTH * MEDIA_HEIGHT) / 8;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private LoadingButton activeBleButton;
+    private int activeBleKind = BLE_ACTION_NONE;
+    private final Runnable bleActionTimeout = this::onBleActionTimeout;
     private final ExecutorService cloudExecutor = Executors.newSingleThreadExecutor();
     private final ArrayDeque<BluetoothGattCharacteristic> descriptorQueue = new ArrayDeque<>();
     private final ArrayDeque<byte[]> commandQueue = new ArrayDeque<>();
@@ -172,7 +194,23 @@ public class MainActivity extends Activity {
     private TextView foundNameView;
     private TextView foundAddressView;
     private TextView foundStatusText;
-    private Button foundConnectButton;
+    private LoadingButton foundConnectButton;
+    private LoadingButton enterScreensaverButton;
+    private LoadingButton refreshProgressButton;
+    private LoadingButton resetProgressButton;
+    private LoadingButton otaUpgradeButton;
+    private LoadingButton readFwButton;
+    private LoadingButton cloudRefreshButton;
+    private LoadingButton refreshBooksButton;
+    private LoadingButton importBookButton;
+    private LoadingButton setScreensaverButton;
+    private LoadingButton readScreensaverButton;
+    private LoadingButton uploadScreensaverButton;
+    private LoadingButton deleteScreenImageButton;
+    private LoadingButton readInfoButton;
+    private LoadingButton readProgressButton;
+    private LoadingButton familiarOnButton;
+    private LoadingButton familiarOffButton;
     private SwipePager connectedPager;
     private TextView[] pageDots;
     private TextView deviceTitleView;
@@ -186,8 +224,8 @@ public class MainActivity extends Activity {
     private LinearLayout deviceBookGridContainer;
     private TextView deviceBooksEditHint;
     private LinearLayout deviceBooksEditRow;
-    private Button deviceBooksDeleteButton;
-    private Button deviceBooksCancelButton;
+    private LoadingButton deviceBooksDeleteButton;
+    private LoadingButton deviceBooksCancelButton;
     private final Set<Integer> deviceBookSelectedIds = new LinkedHashSet<>();
     private final List<Integer> pendingDeleteBookIds = new ArrayList<>();
     private boolean deviceBookEditMode;
@@ -534,7 +572,15 @@ public class MainActivity extends Activity {
 
         @Override
         public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic ch, byte[] value, int status) {
+            if (g != gatt) {
+                return;
+            }
             appendLog("read " + shortUuid(ch.getUuid()) + " status=" + status + ": " + hex(value));
+            if (INFO_UUID.equals(ch.getUuid())) {
+                finishBleAction(BLE_ACTION_READ_INFO);
+            } else if (PROGRESS_UUID.equals(ch.getUuid())) {
+                finishBleAction(BLE_ACTION_READ_PROGRESS);
+            }
         }
 
         @Override
@@ -750,6 +796,7 @@ public class MainActivity extends Activity {
         menuButton.setPadding(dp(10), dp(10), dp(10), dp(10));
         menuButton.setBackground(roundedBackground(0x00000000, 12f, 0));
         menuButton.setOnClickListener(v -> openDrawer());
+        addPressScale(menuButton);
         titleRow.addView(menuButton, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         TextView brandTitle = new TextView(this);
@@ -820,7 +867,7 @@ public class MainActivity extends Activity {
         scanHintLp.topMargin = dp(8);
         scanPage.addView(scanPageHint, scanHintLp);
 
-        Button scanRetryButton = createButton("重新搜索", BUTTON_SECONDARY,
+        LoadingButton scanRetryButton = createButton("重新搜索", BUTTON_SECONDARY,
                 v -> showScanningPageAndStart());
         LinearLayout.LayoutParams scanRetryLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -895,7 +942,7 @@ public class MainActivity extends Activity {
         foundConnectLp.topMargin = dp(26);
         foundPage.addView(foundConnectButton, foundConnectLp);
 
-        Button foundRescanButton = createButton("重新搜索", BUTTON_SECONDARY,
+        LoadingButton foundRescanButton = createButton("重新搜索", BUTTON_SECONDARY,
                 v -> restartScanFromFound());
         foundRescanButton.setTextSize(15);
         LinearLayout.LayoutParams foundRescanLp = new LinearLayout.LayoutParams(
@@ -942,20 +989,18 @@ public class MainActivity extends Activity {
             titleLp.gravity = Gravity.CENTER;
             pageHeader.addView(deviceTitleView, titleLp);
 
-            TextView screensaverButton = new TextView(this);
-            screensaverButton.setText("进入屏保");
-            screensaverButton.setTextSize(13);
-            screensaverButton.setTypeface(Typeface.DEFAULT_BOLD);
-            screensaverButton.setTextColor(COLOR_PRIMARY);
-            screensaverButton.setGravity(Gravity.CENTER);
-            screensaverButton.setBackground(roundedBackground(COLOR_PRIMARY_SOFT, 18f, 0));
-            screensaverButton.setPadding(dp(14), dp(8), dp(14), dp(8));
-            screensaverButton.setOnClickListener(v -> writeCommand(new byte[]{0x06}));
+            enterScreensaverButton = createButton("进入屏保", BUTTON_SOFT,
+                    v -> enterScreensaver());
+            enterScreensaverButton.setTextSize(12);
+            enterScreensaverButton.setMinHeight(dp(38));
+            enterScreensaverButton.setMinimumHeight(dp(38));
+            enterScreensaverButton.setPadding(dp(14), dp(6), dp(14), dp(6));
+            enterScreensaverButton.setCornerRadius(18f);
             FrameLayout.LayoutParams saverBtnLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             saverBtnLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
-            pageHeader.addView(screensaverButton, saverBtnLp);
+            pageHeader.addView(enterScreensaverButton, saverBtnLp);
 
             ImageView hero = new ImageView(this);
             hero.setImageResource(R.drawable.ic_device_demo);
@@ -984,10 +1029,10 @@ public class MainActivity extends Activity {
             deviceSummaryView.setTextSize(14);
             progressCard.addView(deviceSummaryView);
             LinearLayout progressRow = addButtonRow(progressCard);
-            addRowButton(progressRow, "刷新进度", BUTTON_SECONDARY,
-                    v -> writeCommand(new byte[]{0x02}));
-            addRowButton(progressRow, "重置进度", BUTTON_DANGER,
-                    v -> writeCommand(new byte[]{0x04}));
+            refreshProgressButton = addRowButton(progressRow, "刷新进度",
+                    BUTTON_SECONDARY, v -> refreshProgress());
+            resetProgressButton = addRowButton(progressRow, "重置进度",
+                    BUTTON_DANGER, v -> resetProgress());
 
             LinearLayout otaCard = addCard(devicePageRoot);
             addCardTitle(otaCard, "固件升级 (OTA)");
@@ -999,10 +1044,10 @@ public class MainActivity extends Activity {
                     + "设备端 CRC32 校验后写入备用 Bank，由 Bootloader 校验并重启；"
                     + "失败或断电保留原固件。");
             LinearLayout otaRow = addButtonRow(otaCard);
-            addRowButton(otaRow, "选择固件并升级", BUTTON_PRIMARY,
-                    v -> pickFirmwareFile());
-            addRowButton(otaRow, "读取固件版本", BUTTON_SECONDARY,
-                    v -> writeCommand(new byte[]{0x18}));
+            otaUpgradeButton = addRowButton(otaRow, "选择固件并升级",
+                    BUTTON_PRIMARY, v -> pickFirmwareFile());
+            readFwButton = addRowButton(otaRow, "读取固件版本",
+                    BUTTON_SECONDARY, v -> readFirmwareVersion());
         }
 
         // Page 1: cloud wordbooks by category
@@ -1023,8 +1068,8 @@ public class MainActivity extends Activity {
             cloudHeader.addView(cloudPageTitle, new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            Button deviceBooksButton = createButton("设备词书", BUTTON_SECONDARY,
-                    v -> showDeviceBooksOverlay());
+            LoadingButton deviceBooksButton = createButton("设备词书",
+                    BUTTON_SECONDARY, v -> showDeviceBooksOverlay());
             deviceBooksButton.setTextSize(12);
             deviceBooksButton.setMinHeight(dp(38));
             deviceBooksButton.setMinimumHeight(dp(38));
@@ -1035,7 +1080,7 @@ public class MainActivity extends Activity {
             deviceBooksLp.rightMargin = dp(6);
             cloudHeader.addView(deviceBooksButton, deviceBooksLp);
 
-            Button cloudRefreshButton = createButton("刷新", BUTTON_SECONDARY,
+            cloudRefreshButton = createButton("刷新", BUTTON_SECONDARY,
                     v -> refreshCloudBooks());
             cloudRefreshButton.setTextSize(12);
             cloudRefreshButton.setMinHeight(dp(38));
@@ -1094,10 +1139,10 @@ public class MainActivity extends Activity {
             saverRow.addView(screensaverTimeoutView, timeoutParams);
 
             LinearLayout saverButtons = addButtonRow(card);
-            addRowButton(saverButtons, "设置屏保", BUTTON_PRIMARY,
-                    v -> writeScreensaverConfig());
-            addRowButton(saverButtons, "读取屏保配置", BUTTON_SECONDARY,
-                    v -> writeCommand(new byte[]{0x07}));
+            setScreensaverButton = addRowButton(saverButtons, "设置屏保",
+                    BUTTON_PRIMARY, v -> writeScreensaverConfig(setScreensaverButton));
+            readScreensaverButton = addRowButton(saverButtons, "读取屏保配置",
+                    BUTTON_SECONDARY, v -> readScreensaverConfig());
 
             LinearLayout imageCard = addCard(saverPageRoot);
             addCardTitle(imageCard, "自定义屏保图片");
@@ -1131,10 +1176,10 @@ public class MainActivity extends Activity {
                     v -> openDrawActivity());
 
             LinearLayout screenButtons2 = addButtonRow(imageCard);
-            addRowButton(screenButtons2, "上传屏保", BUTTON_PRIMARY,
-                    v -> uploadScreenImage());
-            addRowButton(screenButtons2, "恢复默认", BUTTON_SECONDARY,
-                    v -> deleteScreenImage());
+            uploadScreensaverButton = addRowButton(screenButtons2, "上传屏保",
+                    BUTTON_PRIMARY, v -> uploadScreenImage());
+            deleteScreenImageButton = addRowButton(screenButtons2, "恢复默认",
+                    BUTTON_SECONDARY, v -> deleteScreenImage());
         }
 
         connectedPager.setOnPageChangeListener(page -> {
@@ -1160,6 +1205,7 @@ public class MainActivity extends Activity {
             dot.setTextSize(13);
             dot.setPadding(dp(7), 0, dp(7), 0);
             dot.setOnClickListener(v -> connectedPager.setCurrentPage(page));
+            addPressScale(dot);
             dotsRow.addView(dot);
             pageDots[i] = dot;
         }
@@ -1303,6 +1349,7 @@ public class MainActivity extends Activity {
         row.setClickable(true);
         row.setBackground(roundedBackground(0x00000000, 0f, 0));
         row.setOnClickListener(listener);
+        addPressScale(row);
         parent.addView(row, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1353,6 +1400,7 @@ public class MainActivity extends Activity {
         back.setColorFilter(COLOR_TEXT);
         back.setPadding(dp(10), dp(10), dp(10), dp(10));
         back.setOnClickListener(v -> hideOverlays());
+        addPressScale(back);
         header.addView(back, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         TextView titleView = new TextView(this);
@@ -1402,7 +1450,7 @@ public class MainActivity extends Activity {
                 v -> checkAppUpdate());
         addRowButton(row, "下载并安装", BUTTON_SECONDARY,
                 v -> downloadAndInstallAppUpdate());
-        addHint(root, "云端地址可在“词书”页面修改。");
+        addHint(root, "云端地址可在抽屉“调试与日志”中修改。");
     }
 
     private void buildDebugOverlay(FrameLayout rootScreen) {
@@ -1445,10 +1493,12 @@ public class MainActivity extends Activity {
         LinearLayout controlCard = addCard(root);
         addCardTitle(controlCard, "高级控制");
         LinearLayout readRow = addButtonRow(controlCard);
-        addRowButton(readRow, "读取 Info", BUTTON_SECONDARY,
-                v -> readCharacteristic(infoChar));
-        addRowButton(readRow, "读取 Progress", BUTTON_SECONDARY,
-                v -> readCharacteristic(progressChar));
+        readInfoButton = addRowButton(readRow, "读取 Info", BUTTON_SECONDARY,
+                v -> readCharacteristic(infoChar, readInfoButton,
+                        BLE_ACTION_READ_INFO));
+        readProgressButton = addRowButton(readRow, "读取 Progress", BUTTON_SECONDARY,
+                v -> readCharacteristic(progressChar, readProgressButton,
+                        BLE_ACTION_READ_PROGRESS));
 
         indexView = new EditText(this);
         styleEditText(indexView, "词序号（从 0 开始）",
@@ -1460,10 +1510,10 @@ public class MainActivity extends Activity {
         controlCard.addView(indexView, indexLp);
 
         LinearLayout familiarRow = addButtonRow(controlCard);
-        addRowButton(familiarRow, "标记熟悉", BUTTON_SECONDARY,
-                v -> writeFamiliar(true));
-        addRowButton(familiarRow, "取消熟悉", BUTTON_SECONDARY,
-                v -> writeFamiliar(false));
+        familiarOnButton = addRowButton(familiarRow, "标记熟悉", BUTTON_SECONDARY,
+                v -> writeFamiliar(true, familiarOnButton));
+        familiarOffButton = addRowButton(familiarRow, "取消熟悉", BUTTON_SECONDARY,
+                v -> writeFamiliar(false, familiarOffButton));
 
         LinearLayout logCard = addCard(root);
         addCardTitle(logCard, "运行日志");
@@ -1511,14 +1561,10 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout importRow = addButtonRow(root);
-        addRowButton(importRow, "导入本地词书", BUTTON_PRIMARY,
-                v -> chooseLocalBookImport());
-        addRowButton(importRow, "刷新词书列表", BUTTON_SECONDARY,
-                v -> requestBookList(0));
-
-        LinearLayout sampleRow = addButtonRow(root);
-        addRowButton(sampleRow, "下载示例词书", BUTTON_SECONDARY,
-                v -> startDemoUpload());
+        importBookButton = addRowButton(importRow, "导入本地词书",
+                BUTTON_PRIMARY, v -> chooseLocalBookImport());
+        refreshBooksButton = addRowButton(importRow, "刷新词书列表",
+                BUTTON_SECONDARY, v -> refreshDeviceBookList());
 
         LinearLayout summaryCard = addCard(root);
         addCardTitle(summaryCard, "设备已存词书");
@@ -1581,10 +1627,8 @@ public class MainActivity extends Activity {
     private void chooseLocalBookImport() {
         new AlertDialog.Builder(this)
                 .setTitle("导入本地词书")
-                .setItems(new String[]{"导入 JSON 文件", "导入 CSV 文件"}, (dialog, which) -> {
-                    hideOverlays();
-                    pickImportFile(which == 0);
-                })
+                .setItems(new String[]{"导入 JSON 文件", "导入 CSV 文件"}, (dialog, which) ->
+                        pickImportFile(which == 0))
                 .setNegativeButton("取消", null)
                 .show();
     }
@@ -1608,6 +1652,7 @@ public class MainActivity extends Activity {
             if (bookSummaryView != null) {
                 bookSummaryView.setText("正在读取设备词书...");
             }
+            beginBleAction(refreshBooksButton, BLE_ACTION_BOOK_REFRESH, 20000L);
             requestStorageInfo(false);
             requestBookList(0);
         } else if (bookSummaryView != null) {
@@ -1695,6 +1740,7 @@ public class MainActivity extends Activity {
             }
             return true;
         });
+        addPressScale(cell);
 
         FrameLayout coverBox = new FrameLayout(this);
         cell.addView(coverBox, new LinearLayout.LayoutParams(
@@ -1753,14 +1799,14 @@ public class MainActivity extends Activity {
     private void updateDeviceBooksEditUi() {
         if (deviceBooksEditRow != null) {
             deviceBooksEditRow.setVisibility(
-                    (deviceBookEditMode && !batchDeleting) ? View.VISIBLE : View.GONE);
+                    (deviceBookEditMode || batchDeleting) ? View.VISIBLE : View.GONE);
         }
         if (deviceBooksDeleteButton != null) {
             int count = deviceBookSelectedIds.size();
             deviceBooksDeleteButton.setText("删除所选 (" + count + ")");
+            deviceBooksDeleteButton.setLoading(batchDeleting);
             boolean enabled = (count > 0) && !batchDeleting;
             deviceBooksDeleteButton.setEnabled(enabled);
-            deviceBooksDeleteButton.setAlpha(enabled ? 1f : 0.5f);
         }
         if (deviceBooksCancelButton != null) {
             deviceBooksCancelButton.setEnabled(!batchDeleting);
@@ -1799,6 +1845,10 @@ public class MainActivity extends Activity {
         if (ids.isEmpty()) {
             return;
         }
+        if (!beginBleAction(deviceBooksDeleteButton,
+                BLE_ACTION_BOOK_DELETE, 20000L)) {
+            return;
+        }
         pendingDeleteBookIds.clear();
         pendingDeleteBookIds.addAll(ids);
         deviceBookSelectedIds.clear();
@@ -1817,6 +1867,7 @@ public class MainActivity extends Activity {
         if (pendingDeleteBookIds.isEmpty()) {
             batchDeleting = false;
             currentBatchDeleteId = -1;
+            finishBleAction(BLE_ACTION_BOOK_DELETE);
             updateDeviceBooksEditUi();
             appendLog("batch delete complete");
             setStatus("所选词书已删除");
@@ -1896,6 +1947,11 @@ public class MainActivity extends Activity {
     }
 
     private void hideOverlays() {
+        if (batchDeleting && (deviceBooksOverlay != null) &&
+                (deviceBooksOverlay.getVisibility() == View.VISIBLE)) {
+            setStatus("正在删除词书，请稍候");
+            return;
+        }
         if (appUpdateOverlay != null) {
             appUpdateOverlay.setVisibility(View.GONE);
         }
@@ -1918,6 +1974,29 @@ public class MainActivity extends Activity {
                 buttons[i].setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             }
         }
+    }
+
+    private void addPressScale(View view) {
+        view.setOnTouchListener((v, event) -> {
+            if (!v.isEnabled()) {
+                return false;
+            }
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                v.animate().cancel();
+                v.animate().scaleX(0.96f).scaleY(0.96f)
+                        .setDuration(70)
+                        .start();
+            } else if ((action == MotionEvent.ACTION_UP) ||
+                    (action == MotionEvent.ACTION_CANCEL)) {
+                v.animate().cancel();
+                v.animate().scaleX(1f).scaleY(1f)
+                        .setDuration(140)
+                        .setInterpolator(new OvershootInterpolator(1.8f))
+                        .start();
+            }
+            return false;
+        });
     }
 
     private GradientDrawable roundedBackground(int color, float radiusDp, int strokeColor) {
@@ -1990,28 +2069,9 @@ public class MainActivity extends Activity {
         edit.setPadding(dp(12), dp(10), dp(12), dp(10));
     }
 
-    private Button createButton(String text, int style, View.OnClickListener listener) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setAllCaps(false);
-        button.setTextSize(13);
-        button.setTypeface(Typeface.DEFAULT_BOLD);
-        button.setMinHeight(dp(44));
-        button.setMinimumHeight(dp(44));
-        button.setPadding(dp(6), dp(6), dp(6), dp(6));
-        button.setGravity(Gravity.CENTER);
-        button.setStateListAnimator(null);
-        if (style == BUTTON_PRIMARY) {
-            button.setBackground(roundedBackground(COLOR_PRIMARY, 10f, 0));
-            button.setTextColor(Color.WHITE);
-        } else if (style == BUTTON_DANGER) {
-            button.setBackground(roundedBackground(COLOR_DANGER_SOFT, 10f,
-                    COLOR_DANGER_BORDER));
-            button.setTextColor(COLOR_DANGER);
-        } else {
-            button.setBackground(roundedBackground(COLOR_SURFACE, 10f, 0));
-            button.setTextColor(COLOR_TEXT);
-        }
+    private LoadingButton createButton(String text, int style,
+                                       View.OnClickListener listener) {
+        LoadingButton button = new LoadingButton(this, text, style);
         button.setOnClickListener(listener);
         return button;
     }
@@ -2028,14 +2088,15 @@ public class MainActivity extends Activity {
         return row;
     }
 
-    private void addRowButton(LinearLayout row, String text, int style,
-                              View.OnClickListener listener) {
-        Button button = createButton(text, style, listener);
+    private LoadingButton addRowButton(LinearLayout row, String text, int style,
+                                       View.OnClickListener listener) {
+        LoadingButton button = createButton(text, style, listener);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         params.leftMargin = dp(3);
         params.rightMargin = dp(3);
         row.addView(button, params);
+        return button;
     }
 
     private String[] requiredPermissions() {
@@ -2089,8 +2150,8 @@ public class MainActivity extends Activity {
             return;
         }
         if (foundConnectButton != null) {
+            foundConnectButton.setLoading(false);
             foundConnectButton.setEnabled(true);
-            foundConnectButton.setText("连接");
         }
         scanPage.setVisibility(View.VISIBLE);
         if (foundPage != null) {
@@ -2156,8 +2217,8 @@ public class MainActivity extends Activity {
             connectedContainer.setVisibility(View.GONE);
         }
         if (foundConnectButton != null) {
+            foundConnectButton.setLoading(false);
             foundConnectButton.setEnabled(true);
-            foundConnectButton.setText("连接");
         }
         if (radarView != null) {
             radarView.setScanning(true);
@@ -2241,8 +2302,8 @@ public class MainActivity extends Activity {
             foundStatusText.setText("发现设备，是否连接？");
         }
         if (foundConnectButton != null) {
+            foundConnectButton.setLoading(false);
             foundConnectButton.setEnabled(true);
-            foundConnectButton.setText("连接");
         }
         scanPage.setVisibility(View.GONE);
         foundPage.setVisibility(View.VISIBLE);
@@ -2251,8 +2312,8 @@ public class MainActivity extends Activity {
 
     private void restartScanFromFound() {
         if (foundConnectButton != null) {
+            foundConnectButton.setLoading(false);
             foundConnectButton.setEnabled(true);
-            foundConnectButton.setText("连接");
         }
         pendingScanDevice = null;
         showScanningPageAndStart();
@@ -2274,6 +2335,9 @@ public class MainActivity extends Activity {
             setStatus("请先开启手机蓝牙");
             return;
         }
+        if (!beginBleAction(foundConnectButton, BLE_ACTION_CONNECT, 15000L)) {
+            return;
+        }
         cancelOtaReconnect();
         stopScan();
         final ScanDevice device = pendingScanDevice;
@@ -2284,13 +2348,10 @@ public class MainActivity extends Activity {
             if (foundStatusText != null) {
                 foundStatusText.setText("无法连接所选设备");
             }
+            finishBleAction(BLE_ACTION_CONNECT);
             return;
         }
         connectedDeviceName = device.name;
-        if (foundConnectButton != null) {
-            foundConnectButton.setEnabled(false);
-            foundConnectButton.setText("正在连接…");
-        }
         if (foundStatusText != null) {
             foundStatusText.setText("正在连接 " + device.name + "…");
         }
@@ -2310,17 +2371,14 @@ public class MainActivity extends Activity {
             requestPermissions(requiredPermissions(), REQ_PERMISSIONS);
             return;
         }
-        closeGatt();
+        closeGatt(false);
         try {
             setStatus("Connecting to " + target.getAddress() + "...");
             gatt = target.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
             appendLog("connectGatt " + target.getAddress());
         } catch (SecurityException e) {
             setStatus("Connect permission denied");
-            if (foundConnectButton != null) {
-                foundConnectButton.setEnabled(true);
-                foundConnectButton.setText("连接");
-            }
+            finishBleAction(BLE_ACTION_CONNECT);
         }
     }
 
@@ -2354,6 +2412,7 @@ public class MainActivity extends Activity {
             connectedPager.setCurrentPage(0, false);
         }
         updatePageDots(0);
+        finishBleAction(BLE_ACTION_CONNECT);
     }
 
     private void disconnectDevice() {
@@ -2377,6 +2436,10 @@ public class MainActivity extends Activity {
     }
 
     private void closeGatt() {
+        closeGatt(true);
+    }
+
+    private void closeGatt(boolean finishActions) {
         connectedDeviceAddress = null;
         if (gatt != null) {
             try {
@@ -2424,6 +2487,12 @@ public class MainActivity extends Activity {
         bookCounts.clear();
         bookIds.clear();
         runOnUiThread(() -> {
+            if (finishActions) {
+                finishAllBleActionsOnMain();
+                if (foundConnectButton != null) {
+                    foundConnectButton.setEnabled(true);
+                }
+            }
             if (bookSummaryView != null) {
                 bookSummaryView.setText("连接后自动获取词书列表");
             }
@@ -2456,21 +2525,28 @@ public class MainActivity extends Activity {
         titleBytes = null;
     }
 
-    private void readCharacteristic(BluetoothGattCharacteristic ch) {
+    private void readCharacteristic(BluetoothGattCharacteristic ch,
+                                    LoadingButton button, int kind) {
         if ((gatt == null) || (ch == null)) {
             setStatus("未连接或特征不存在");
+            return;
+        }
+        if (!beginBleAction(button, kind, 6000L)) {
             return;
         }
         try {
             if (!gatt.readCharacteristic(ch)) {
                 appendLog("read returned false");
+                finishBleAction(kind);
+                setStatus("读取失败");
             }
         } catch (SecurityException e) {
             appendLog("read: " + e);
+            finishBleAction(kind);
         }
     }
 
-    private void writeFamiliar(boolean value) {
+    private void writeFamiliar(boolean value, LoadingButton button) {
         int index;
         try {
             index = Integer.parseInt(indexView.getText().toString().trim());
@@ -2482,12 +2558,15 @@ public class MainActivity extends Activity {
             setStatus("词序号不能为负");
             return;
         }
+        if (!beginBleAction(button, BLE_ACTION_FAMILIAR, 6000L)) {
+            return;
+        }
         byte lo = (byte) (index & 0xFF);
         byte hi = (byte) ((index >> 8) & 0xFF);
         writeCommand(new byte[]{0x03, lo, hi, (byte) (value ? 1 : 0)});
     }
 
-    private void writeScreensaverConfig() {
+    private void writeScreensaverConfig(LoadingButton button) {
         int timeout;
         try {
             timeout = Integer.parseInt(screensaverTimeoutView.getText().toString().trim());
@@ -2499,10 +2578,178 @@ public class MainActivity extends Activity {
             setStatus("屏保超时需在 10~86400 秒之间");
             return;
         }
+        if (!beginBleAction(button, BLE_ACTION_SET_SCREENSAVER, 6000L)) {
+            return;
+        }
         byte lo = (byte) (timeout & 0xFF);
         byte hi = (byte) ((timeout >> 8) & 0xFF);
         writeCommand(new byte[]{0x08, (byte) (screensaverEnabledView.isChecked() ? 1 : 0),
                 lo, hi});
+    }
+
+    private void enterScreensaver() {
+        if (!beginBleAction(enterScreensaverButton,
+                BLE_ACTION_ENTER_SCREENSAVER, 6000L)) {
+            return;
+        }
+        writeCommand(new byte[]{0x06});
+    }
+
+    private void refreshProgress() {
+        if (!beginBleAction(refreshProgressButton,
+                BLE_ACTION_REFRESH_PROGRESS, 6000L)) {
+            return;
+        }
+        writeCommand(new byte[]{0x02});
+    }
+
+    private void resetProgress() {
+        if (!beginBleAction(resetProgressButton,
+                BLE_ACTION_RESET_PROGRESS, 6000L)) {
+            return;
+        }
+        writeCommand(new byte[]{0x04});
+    }
+
+    private void readFirmwareVersion() {
+        if (!beginBleAction(readFwButton, BLE_ACTION_FW_VERSION, 6000L)) {
+            return;
+        }
+        writeCommand(new byte[]{0x18});
+    }
+
+    private void readScreensaverConfig() {
+        if (!beginBleAction(readScreensaverButton,
+                BLE_ACTION_GET_SCREENSAVER, 6000L)) {
+            return;
+        }
+        writeCommand(new byte[]{0x07});
+    }
+
+    private void refreshDeviceBookList() {
+        if ((gatt == null) || (cmdChar == null)) {
+            setStatus("请先连接设备");
+            return;
+        }
+        if (!beginBleAction(refreshBooksButton, BLE_ACTION_BOOK_REFRESH, 20000L)) {
+            return;
+        }
+        requestBookList(0);
+    }
+
+    private boolean beginBleAction(LoadingButton button, int kind, long timeoutMs) {
+        if (activeBleKind != BLE_ACTION_NONE) {
+            setStatus("正在与设备通信，请稍候");
+            return false;
+        }
+        if ((kind != BLE_ACTION_CONNECT) &&
+                ((gatt == null) || (cmdChar == null))) {
+            setStatus("请先连接设备");
+            return false;
+        }
+        if ((kind != BLE_ACTION_CONNECT) && (connectRefreshStep != 0)) {
+            setStatus("正在读取设备状态，请稍候");
+            return false;
+        }
+        activeBleKind = kind;
+        activeBleButton = button;
+        if (button != null) {
+            button.setLoading(true);
+        }
+        handler.removeCallbacks(bleActionTimeout);
+        handler.postDelayed(bleActionTimeout, timeoutMs);
+        return true;
+    }
+
+    private void finishBleAction(int kind) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            finishBleActionOnMain(kind);
+        } else {
+            handler.post(() -> finishBleActionOnMain(kind));
+        }
+    }
+
+    private void finishBleActionOnMain(int kind) {
+        if (activeBleKind != kind) {
+            return;
+        }
+        handler.removeCallbacks(bleActionTimeout);
+        LoadingButton button = activeBleButton;
+        activeBleButton = null;
+        activeBleKind = BLE_ACTION_NONE;
+        if (button != null) {
+            button.setLoading(false);
+        }
+    }
+
+    private void finishAllBleActionsOnMain() {
+        handler.removeCallbacks(bleActionTimeout);
+        LoadingButton button = activeBleButton;
+        activeBleButton = null;
+        activeBleKind = BLE_ACTION_NONE;
+        if (button != null) {
+            button.setLoading(false);
+        }
+    }
+
+    private void rearmBleActionTimeout(int kind, long timeoutMs) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (activeBleKind == kind) {
+                handler.removeCallbacks(bleActionTimeout);
+                handler.postDelayed(bleActionTimeout, timeoutMs);
+            }
+        } else {
+            handler.post(() -> {
+                if (activeBleKind == kind) {
+                    handler.removeCallbacks(bleActionTimeout);
+                    handler.postDelayed(bleActionTimeout, timeoutMs);
+                }
+            });
+        }
+    }
+
+    private void onBleActionTimeout() {
+        int kind = activeBleKind;
+        if (kind == BLE_ACTION_NONE) {
+            return;
+        }
+        appendLog("BLE action timeout kind=" + kind);
+        switch (kind) {
+            case BLE_ACTION_BOOK_UPLOAD:
+                pendingUpload = null;
+                abortUpload("设备响应超时");
+                setStatus("词书上传超时，请重试");
+                break;
+            case BLE_ACTION_OTA:
+                failOta("设备响应超时");
+                break;
+            case BLE_ACTION_UPLOAD_SCREENSAVER:
+                failMedia("设备响应超时");
+                break;
+            case BLE_ACTION_BOOK_DELETE:
+                batchDeleting = false;
+                pendingDeleteBookIds.clear();
+                currentBatchDeleteId = -1;
+                updateDeviceBooksEditUi();
+                rebuildDeviceBookCards();
+                setStatus("批量删除超时，请重试");
+                break;
+            case BLE_ACTION_BOOK_REFRESH:
+                listFetchActive = false;
+                clearTitleFetch();
+                setStatus("读取词书列表超时，请重试");
+                break;
+            case BLE_ACTION_CONNECT:
+                setStatus("连接超时，请重新搜索设备");
+                finishAllBleActionsOnMain();
+                closeGatt();
+                showScanningPageAndStart();
+                return;
+            default:
+                setStatus("设备响应超时，请重试");
+                break;
+        }
+        finishBleActionOnMain(kind);
     }
 
     private void writeCommand(byte[] data) {
@@ -2781,6 +3028,7 @@ public class MainActivity extends Activity {
 
     private void failMedia(String reason) {
         resetMediaState();
+        finishBleAction(BLE_ACTION_UPLOAD_SCREENSAVER);
         appendLog("media transfer failed: " + reason);
         setStatus("传输失败: " + reason);
         if ((gatt != null) && (cmdChar != null)) {
@@ -2819,6 +3067,7 @@ public class MainActivity extends Activity {
     private void failOta(String reason) {
         boolean wasActive = (otaState != OTA_IDLE) && (otaState != OTA_WAITING_REBOOT);
         resetOtaState();
+        finishBleAction(BLE_ACTION_OTA);
         appendLog("OTA aborted: " + reason);
         setStatus("固件升级失败: " + reason);
         if (wasActive && (gatt != null) && (cmdChar != null)) {
@@ -2896,6 +3145,9 @@ public class MainActivity extends Activity {
             setStatus("固件文件大小无效");
             return;
         }
+        if (!beginBleAction(otaUpgradeButton, BLE_ACTION_OTA, 60000L)) {
+            return;
+        }
         otaPayload = payload;
         otaFileName = (fileName == null) ? "" : fileName;
         otaCrc = crcValue & 0xFFFFFFFFL;
@@ -2966,6 +3218,7 @@ public class MainActivity extends Activity {
         if (((otaOffset / 4096) != (previousOffset / 4096)) ||
                 (otaOffset >= otaPayload.length)) {
             appendLog("OTA uploaded " + otaOffset + "/" + otaPayload.length);
+            rearmBleActionTimeout(BLE_ACTION_OTA, 20000L);
         }
         handler.postDelayed(this::sendNextOtaChunk, 40);
     }
@@ -2982,6 +3235,10 @@ public class MainActivity extends Activity {
         if ((pendingScreenBytes == null) ||
                 (pendingScreenBytes.length != MEDIA_PAGE_BYTES)) {
             setStatus("请先选择图片或使用涂鸦画板生成图片");
+            return;
+        }
+        if (!beginBleAction(uploadScreensaverButton,
+                BLE_ACTION_UPLOAD_SCREENSAVER, 60000L)) {
             return;
         }
         mediaState = MEDIA_WAIT_BEGIN;
@@ -3005,6 +3262,10 @@ public class MainActivity extends Activity {
         }
         if (isTransferBusy()) {
             setStatus("正在传输中，请稍候");
+            return;
+        }
+        if (!beginBleAction(deleteScreenImageButton,
+                BLE_ACTION_DELETE_SCREENSAVER, 8000L)) {
             return;
         }
         appendLog("delete custom screensaver image");
@@ -3055,6 +3316,10 @@ public class MainActivity extends Activity {
         }
         mediaOffset += mediaChunkLength;
         mediaChunkInFlight = false;
+        if (((mediaOffset % 240) == 0) ||
+                (mediaOffset >= mediaPayload.length)) {
+            rearmBleActionTimeout(BLE_ACTION_UPLOAD_SCREENSAVER, 15000L);
+        }
         if (((mediaOffset % 200) == 0) ||
                 (mediaOffset >= mediaPayload.length)) {
             appendLog("uploaded " + mediaOffset + "/" + mediaPayload.length);
@@ -3228,20 +3493,8 @@ public class MainActivity extends Activity {
         return packed;
     }
 
-    private void startDemoUpload() {
-        List<String[]> words = new ArrayList<>();
-        words.add(new String[]{"apple", "/ˈæpl/", "n. 苹果"});
-        words.add(new String[]{"book", "/bʊk/", "n. 书；书籍"});
-        words.add(new String[]{"computer", "/kəmˈpjuːtə/", "n. 电脑；计算机"});
-        words.add(new String[]{"water", "/ˈwɔːtə/", "n. 水"});
-        words.add(new String[]{"friend", "/frend/", "n. 朋友"});
-        words.add(new String[]{"study", "/ˈstʌdi/", "v. 学习；研究"});
-        words.add(new String[]{"happy", "/ˈhæpi/", "adj. 高兴的；快乐的"});
-        words.add(new String[]{"music", "/ˈmjuːzɪk/", "n. 音乐"});
-        startBookUpload("示例词书", words);
-    }
-
-    private void startBookUpload(String title, List<String[]> words) {
+    private void startBookUpload(String title, List<String[]> words,
+                                 LoadingButton actionButton) {
         if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
             setStatus("Not connected");
             return;
@@ -3257,6 +3510,9 @@ public class MainActivity extends Activity {
             String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
             appendLog("build package failed: " + message);
             setStatus("无法下载: " + message);
+            return;
+        }
+        if (!beginBleAction(actionButton, BLE_ACTION_BOOK_UPLOAD, 60000L)) {
             return;
         }
         pendingUpload = new PendingUpload();
@@ -3317,6 +3573,7 @@ public class MainActivity extends Activity {
             if (pendingUpload != null) {
                 pendingUpload = null;
                 setStatus("获取存储容量失败");
+                finishBleAction(BLE_ACTION_BOOK_UPLOAD);
                 return;
             }
             if (storageThenList) {
@@ -3350,6 +3607,7 @@ public class MainActivity extends Activity {
                         + " free=" + storageFree);
                 setStatus("存储空间不足：需要 " + pending.data.length
                         + " 字节，可用 " + storageFree + " 字节");
+                finishBleAction(BLE_ACTION_BOOK_UPLOAD);
             }
             return;
         }
@@ -3413,51 +3671,62 @@ public class MainActivity extends Activity {
                     }
                 });
             }
+            finishBleAction(BLE_ACTION_REFRESH_PROGRESS);
             return;
         }
 
         if (command == 0x83) {
             appendLog("familiar ack status=" + status);
             setStatus(status == 0 ? "已更新熟悉标记" : "更新熟悉标记失败");
+            finishBleAction(BLE_ACTION_FAMILIAR);
             return;
         }
 
         if (command == 0x84) {
             appendLog("progress reset status=" + status);
             setStatus(status == 0 ? "进度已重置" : "重置进度失败");
+            finishBleAction(BLE_ACTION_RESET_PROGRESS);
             return;
         }
 
         if (command == 0x86) {
             appendLog("enter screensaver status=" + status);
             setStatus(status == 0 ? "已进入屏保" : "屏保命令失败");
+            finishBleAction(BLE_ACTION_ENTER_SCREENSAVER);
             return;
         }
 
-        if ((command == 0x87) && (status == 0) && (value.length >= 5)) {
-            boolean enabled = (value[2] & 0xFF) != 0;
-            int timeout = (value[3] & 0xFF) | ((value[4] & 0xFF) << 8);
-            runOnUiThread(() -> {
-                screensaverEnabledView.setChecked(enabled);
-                screensaverTimeoutView.setText(String.valueOf(timeout));
-            });
-            appendLog("screensaver: enabled=" + enabled + " timeout=" + timeout + "s");
-            if (connectRefreshStep == 2) {
-                connectRefreshStep = 3;
-                handler.post(() -> {
-                    if (gatt != null) {
-                        writeCommand(new byte[]{0x18});
-                    }
+        if (command == 0x87) {
+            if ((status == 0) && (value.length >= 5)) {
+                boolean enabled = (value[2] & 0xFF) != 0;
+                int timeout = (value[3] & 0xFF) | ((value[4] & 0xFF) << 8);
+                runOnUiThread(() -> {
+                    screensaverEnabledView.setChecked(enabled);
+                    screensaverTimeoutView.setText(String.valueOf(timeout));
                 });
+                appendLog("screensaver: enabled=" + enabled + " timeout=" + timeout + "s");
+                if (connectRefreshStep == 2) {
+                    connectRefreshStep = 3;
+                    handler.post(() -> {
+                        if (gatt != null) {
+                            writeCommand(new byte[]{0x18});
+                        }
+                    });
+                } else {
+                    setStatus("已读取屏保配置");
+                }
             } else {
-                setStatus("已读取屏保配置");
+                appendLog("screensaver read failed status=" + status);
+                setStatus("读取屏保配置失败");
             }
+            finishBleAction(BLE_ACTION_GET_SCREENSAVER);
             return;
         }
 
         if (command == 0x88) {
             appendLog("screensaver set status=" + status);
             setStatus(status == 0 ? "屏保配置已保存" : "屏保配置无效");
+            finishBleAction(BLE_ACTION_SET_SCREENSAVER);
             return;
         }
 
@@ -3468,6 +3737,7 @@ public class MainActivity extends Activity {
                 listFetchActive = false;
                 appendLog("book list response too short");
                 setStatus("获取词书列表失败");
+                finishBleAction(BLE_ACTION_BOOK_REFRESH);
             }
             return;
         }
@@ -3475,6 +3745,7 @@ public class MainActivity extends Activity {
         if (command == 0x95) {
             if (batchDeleting) {
                 if (status == 0) {
+                    rearmBleActionTimeout(BLE_ACTION_BOOK_DELETE, 10000L);
                     final int deletedId = currentBatchDeleteId;
                     appendLog("book delete complete id=" + deletedId);
                     runOnUiThread(() -> {
@@ -3491,6 +3762,7 @@ public class MainActivity extends Activity {
                     batchDeleting = false;
                     pendingDeleteBookIds.clear();
                     currentBatchDeleteId = -1;
+                    finishBleAction(BLE_ACTION_BOOK_DELETE);
                     runOnUiThread(this::updateDeviceBooksEditUi);
                     requestBookList(0);
                 }
@@ -3545,6 +3817,7 @@ public class MainActivity extends Activity {
             } else {
                 setStatus(status == 0 ? "已读取固件版本" : "读取固件版本失败");
             }
+            finishBleAction(BLE_ACTION_FW_VERSION);
             return;
         }
 
@@ -3573,6 +3846,7 @@ public class MainActivity extends Activity {
                 setStatus("下载被拒绝（合并空间或数据错误）");
                 appendLog("wordbook upload rejected");
             }
+            finishBleAction(BLE_ACTION_BOOK_UPLOAD);
             return;
         }
 
@@ -3602,6 +3876,7 @@ public class MainActivity extends Activity {
                 return;
             }
             resetMediaState();
+            finishBleAction(BLE_ACTION_UPLOAD_SCREENSAVER);
             if (status == 0) {
                 appendLog("screensaver image uploaded");
                 setStatus("屏保图片已保存");
@@ -3620,6 +3895,7 @@ public class MainActivity extends Activity {
         if (command == 0xA2) {
             appendLog("screensaver image delete status=" + status);
             setStatus(status == 0 ? "已恢复默认屏保" : "删除屏保图片失败");
+            finishBleAction(BLE_ACTION_DELETE_SCREENSAVER);
             if (status == 0) {
                 handler.postDelayed(() -> {
                     if (gatt != null) {
@@ -3664,6 +3940,7 @@ public class MainActivity extends Activity {
                 cancelOtaReconnect();
                 otaReconnectPending = true;
                 otaReconnectAttempts = 0;
+                finishBleAction(BLE_ACTION_OTA);
                 // Fallback if Android does not deliver the old link's
                 // supervision-timeout disconnect event.
                 scheduleOtaReconnect(8000);
@@ -3685,6 +3962,7 @@ public class MainActivity extends Activity {
             listFetchActive = false;
             appendLog("book list failed status=" + status);
             setStatus("获取词书列表失败");
+            finishBleAction(BLE_ACTION_BOOK_REFRESH);
             return;
         }
         int total = (value[2] & 0xFF) | ((value[3] & 0xFF) << 8);
@@ -3692,6 +3970,7 @@ public class MainActivity extends Activity {
         int pageCount = value[6] & 0xFF;
         if (value.length < (7 + pageCount * 4)) {
             listFetchActive = false;
+            finishBleAction(BLE_ACTION_BOOK_REFRESH);
             return;
         }
         if (!listFetchActive || (offset == 0)) {
@@ -3750,6 +4029,9 @@ public class MainActivity extends Activity {
         clearTitleFetch();
         titleQueue.addAll(bookIds);
         requestNextTitle();
+        if (titleQueue.isEmpty() && (titleSlot < 0)) {
+            finishBleAction(BLE_ACTION_BOOK_REFRESH);
+        }
     }
 
     private void requestNextTitle() {
@@ -3827,8 +4109,12 @@ public class MainActivity extends Activity {
             appendLog("book title id " + slot + ": "
                     + (title.isEmpty() ? "(无标题)" : title));
             runOnUiThread(this::rebuildDeviceBookCards);
+            rearmBleActionTimeout(BLE_ACTION_BOOK_REFRESH, 10000L);
         }
         requestNextTitle();
+        if (titleQueue.isEmpty() && (titleSlot < 0)) {
+            finishBleAction(BLE_ACTION_BOOK_REFRESH);
+        }
     }
 
     private void sendNextUploadChunk() {
@@ -3875,12 +4161,14 @@ public class MainActivity extends Activity {
         if (((uploadOffset / 4096) != (previousOffset / 4096)) ||
                 (uploadOffset >= uploadPackage.length)) {
             appendLog("uploaded " + uploadOffset + "/" + uploadPackage.length);
+            rearmBleActionTimeout(BLE_ACTION_BOOK_UPLOAD, 15000L);
         }
         handler.postDelayed(this::sendNextUploadChunk, 40);
     }
 
     private void abortUpload(String reason) {
         if (uploadState == UPLOAD_IDLE) {
+            finishBleAction(BLE_ACTION_BOOK_UPLOAD);
             return;
         }
         uploadState = UPLOAD_IDLE;
@@ -3888,6 +4176,7 @@ public class MainActivity extends Activity {
         uploadBeginWritten = false;
         uploadBeginResponse = false;
         appendLog("upload aborted: " + reason);
+        finishBleAction(BLE_ACTION_BOOK_UPLOAD);
         if ((gatt != null) && (cmdChar != null)) {
             writeCommand(new byte[]{0x12});
         }
@@ -4139,7 +4428,7 @@ public class MainActivity extends Activity {
                     : parseCsvBook(text, fallbackTitle);
             appendLog("import " + (requestCode == REQ_PICK_JSON ? "JSON" : "CSV")
                     + ": title=" + book.title + " words=" + book.words.size());
-            startBookUpload(book.title, book.words);
+            startBookUpload(book.title, book.words, importBookButton);
         } catch (Exception e) {
             String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
             appendLog("import failed: " + message);
@@ -4332,6 +4621,9 @@ public class MainActivity extends Activity {
     }
 
     private void applyCloudBooks(List<CloudBook> books) {
+        if (cloudRefreshButton != null) {
+            cloudRefreshButton.setLoading(false);
+        }
         cloudBooks.clear();
         cloudBooks.addAll(books);
         expandedCloudCategories.clear();
@@ -4446,7 +4738,7 @@ public class MainActivity extends Activity {
         }
 
         if (books.size() > 6) {
-            Button toggle = createButton(expanded ? "收起" : "查看全部",
+            LoadingButton toggle = createButton(expanded ? "收起" : "查看全部",
                     BUTTON_SECONDARY, v -> {
                         if (expandedCloudCategories.contains(category)) {
                             expandedCloudCategories.remove(category);
@@ -4468,6 +4760,7 @@ public class MainActivity extends Activity {
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setClickable(true);
         cell.setOnClickListener(v -> downloadCloudBookToDevice(book));
+        addPressScale(cell);
 
         TextView cover = new TextView(this);
         cover.setText(book.title);
@@ -4533,6 +4826,9 @@ public class MainActivity extends Activity {
             return;
         }
         cloudBusy = true;
+        if (cloudRefreshButton != null) {
+            cloudRefreshButton.setLoading(true);
+        }
         setStatus("正在获取云端词书列表...");
         if (cloudSummaryView != null) {
             cloudSummaryView.setText("正在获取云端词书列表...");
@@ -4558,6 +4854,9 @@ public class MainActivity extends Activity {
                         return;
                     }
                     cloudBusy = false;
+                    if (cloudRefreshButton != null) {
+                        cloudRefreshButton.setLoading(false);
+                    }
                     appendLog("cloud list failed: " + message);
                     setStatus("获取云端词书失败: " + message);
                     if (cloudSummaryView != null) {
@@ -4604,7 +4903,7 @@ public class MainActivity extends Activity {
                         setStatus("设备已断开，无法上传云端词书");
                         return;
                     }
-                    startBookUpload(book.title, book.words);
+                    startBookUpload(book.title, book.words, null);
                 });
             } catch (Exception e) {
                 final String message = (e.getMessage() != null)

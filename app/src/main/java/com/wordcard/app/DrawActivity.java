@@ -17,7 +17,6 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
@@ -42,7 +41,7 @@ public class DrawActivity extends Activity {
     private DrawingView drawingView;
     private EditText textInput;
     private SeekBar sizeSeek;
-    private Button modeButton;
+    private LoadingButton modeButton;
     private boolean textMode;
 
     private int dp(float value) {
@@ -153,16 +152,18 @@ public class DrawActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        addActionButton(actionRow, "取消", v -> finish());
-        addActionButton(actionRow, "完成", v -> finishWithImage());
+        addActionButton(actionRow, "取消", LoadingButton.STYLE_SECONDARY,
+                v -> finish());
+        addActionButton(actionRow, "完成", LoadingButton.STYLE_PRIMARY,
+                v -> finishWithImage());
     }
 
-    private Button addToolButton(LinearLayout parent, String text,
-                                 View.OnClickListener listener) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setAllCaps(false);
-        button.setTextSize(12);
+    private LoadingButton addToolButton(LinearLayout parent, String text,
+                                        View.OnClickListener listener) {
+        LoadingButton button = new LoadingButton(this, text,
+                LoadingButton.STYLE_SECONDARY);
+        button.setTextSize(11);
+        button.setMaxLines(2);
         button.setOnClickListener(listener);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -172,11 +173,9 @@ public class DrawActivity extends Activity {
         return button;
     }
 
-    private void addActionButton(LinearLayout parent, String text,
+    private void addActionButton(LinearLayout parent, String text, int style,
                                  View.OnClickListener listener) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setAllCaps(false);
+        LoadingButton button = new LoadingButton(this, text, style);
         button.setOnClickListener(listener);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
