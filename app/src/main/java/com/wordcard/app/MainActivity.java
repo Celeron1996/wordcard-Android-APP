@@ -60,6 +60,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -109,7 +110,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.9";
+    private static final String APP_VERSION = "2.10";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -257,6 +258,17 @@ public class MainActivity extends Activity {
     private final List<CloudBook> cloudBooks = new ArrayList<>();
     private final Set<String> expandedCloudCategories = new HashSet<>();
     private boolean cloudBusy;
+    private String cloudDownloadBookId;
+    private volatile int cloudDownloadProgress;
+    private FrameLayout activeCloudCoverBox;
+    private LinearLayout cloudDownloadOverlayView;
+    private ProgressBar cloudDownloadProgressBar;
+    private TextView cloudDownloadPercentView;
+    private FrameLayout otaProgressOverlay;
+    private ProgressBar otaProgressBar;
+    private TextView otaProgressPercentView;
+    private TextView otaProgressStatusView;
+    private int lastOtaProgressPercent = -1;
     private TextView appUpdateSummaryView;
     private boolean appUpdateBusy;
     private String availableUpdateUrl = "";
@@ -496,6 +508,7 @@ public class MainActivity extends Activity {
                 if (otaRebootWait) {
                     appendLog("device rebooted, scheduling reconnect");
                     setStatus("设备已重启，正在重新连接...");
+                    updateOtaProgressDialog(100, "设备已重启，正在重新连接...");
                     otaReconnectAttempts = 0;
                     scheduleOtaReconnect(2000);
                 } else if (otaRetry) {
@@ -503,16 +516,20 @@ public class MainActivity extends Activity {
                     if (otaReconnectAttempts >= 3) {
                         appendLog("OTA reconnect failed after retries");
                         cancelOtaReconnect();
+                        hideOtaProgressDialog();
                         setStatus("自动重连失败，请重新搜索设备");
                         showScanningPageAndStart();
                     } else {
                         appendLog("OTA reconnect failed, retry "
                                 + otaReconnectAttempts);
                         setStatus("重新连接失败，正在重试...");
+                        updateOtaProgressDialog(100, "设备已重启，正在重新连接（重试 "
+                                + otaReconnectAttempts + "）...");
                         scheduleOtaReconnect(2500);
                     }
                 } else {
                     appendLog("device disconnected, starting scan");
+                    hideOtaProgressDialog();
                     setStatus("设备已断开，正在重新搜索...");
                     showScanningPageAndStart();
                 }
@@ -536,12 +553,18 @@ public class MainActivity extends Activity {
             servicesRequested = true;
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 setStatus("Service discovery failed: " + status);
+                if (otaReconnectPending) {
+                    onOtaReconnectFailed("service discovery status=" + status);
+                }
                 return;
             }
             BluetoothGattService service = g.getService(SERVICE_UUID);
             if (service == null) {
                 setStatus("WordCard service not found");
                 appendLog("service missing: " + SERVICE_UUID);
+                if (otaReconnectPending) {
+                    onOtaReconnectFailed("service missing");
+                }
                 return;
             }
             cmdChar = service.getCharacteristic(CMD_UUID);
@@ -553,6 +576,9 @@ public class MainActivity extends Activity {
             if ((cmdChar == null) || (rspChar == null) || (progressChar == null) ||
                     (infoChar == null) || (dataChar == null)) {
                 setStatus("Missing characteristic");
+                if (otaReconnectPending) {
+                    onOtaReconnectFailed("missing characteristic");
+                }
                 return;
             }
             appendLog("data props=0x" + Integer.toHexString(dataChar.getProperties())
@@ -577,6 +603,8 @@ public class MainActivity extends Activity {
             appendLog("descriptor write status=" + status);
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 writeNextDescriptor();
+            } else if (otaReconnectPending) {
+                onOtaReconnectFailed("descriptor write status=" + status);
             }
         }
 
@@ -681,6 +709,8 @@ public class MainActivity extends Activity {
             if (otaReconnectPending) {
                 appendLog("OTA reconnect complete");
                 cancelOtaReconnect();
+                hideOtaProgressDialog();
+                setStatus("固件升级完成，设备已重新连接");
             }
             updateDeviceSummary("已连接，正在读取设备状态...");
             if (gatt != null) {
@@ -701,6 +731,9 @@ public class MainActivity extends Activity {
             gatt.setCharacteristicNotification(ch, true);
         } catch (SecurityException e) {
             appendLog("setCharacteristicNotification: " + e);
+            if (otaReconnectPending) {
+                onOtaReconnectFailed("set notification failed");
+            }
             return;
         }
         BluetoothGattDescriptor cccd = ch.getDescriptor(CCCD_UUID);
@@ -1236,6 +1269,7 @@ public class MainActivity extends Activity {
         buildAppUpdateOverlay(rootScreen);
         buildDebugOverlay(rootScreen);
         buildDeviceBooksOverlay(rootScreen);
+        buildOtaProgressOverlay(rootScreen);
     }
 
     private LinearLayout createConnectedPage(SwipePager pager) {
@@ -1574,6 +1608,140 @@ public class MainActivity extends Activity {
                 v -> copyLog());
         addRowButton(logButtons, "清空日志", BUTTON_SECONDARY,
                 v -> logView.setText(""));
+    }
+
+    private void buildOtaProgressOverlay(FrameLayout rootScreen) {
+        otaProgressOverlay = new FrameLayout(this);
+        otaProgressOverlay.setBackgroundColor(0xB3000000);
+        otaProgressOverlay.setClickable(true);
+        otaProgressOverlay.setFocusable(true);
+        otaProgressOverlay.setVisibility(View.GONE);
+        otaProgressOverlay.setOnClickListener(v -> {
+            /* Consume clicks so underlying controls stay frozen during OTA. */
+        });
+        rootScreen.addView(otaProgressOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(roundedBackground(COLOR_CARD, 16f, COLOR_BORDER));
+        card.setPadding(dp(20), dp(20), dp(20), dp(18));
+        card.setElevation(dp(8));
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.gravity = Gravity.CENTER;
+        cardLp.leftMargin = dp(28);
+        cardLp.rightMargin = dp(28);
+        otaProgressOverlay.addView(card, cardLp);
+
+        TextView title = new TextView(this);
+        title.setText("固件升级中");
+        title.setTextSize(19);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(COLOR_TEXT);
+        title.setGravity(Gravity.CENTER);
+        card.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        otaProgressStatusView = new TextView(this);
+        otaProgressStatusView.setText("正在准备固件升级...");
+        otaProgressStatusView.setTextSize(13);
+        otaProgressStatusView.setTextColor(COLOR_MUTED);
+        otaProgressStatusView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.topMargin = dp(10);
+        card.addView(otaProgressStatusView, statusLp);
+
+        otaProgressBar = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        otaProgressBar.setIndeterminate(false);
+        otaProgressBar.setMax(100);
+        otaProgressBar.setProgress(0);
+        otaProgressBar.setProgressTintList(
+                android.content.res.ColorStateList.valueOf(COLOR_PRIMARY));
+        otaProgressBar.setProgressBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(0xFFE5E7EB));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(10));
+        barLp.topMargin = dp(16);
+        card.addView(otaProgressBar, barLp);
+
+        otaProgressPercentView = new TextView(this);
+        otaProgressPercentView.setText("0%");
+        otaProgressPercentView.setTextSize(26);
+        otaProgressPercentView.setTypeface(Typeface.DEFAULT_BOLD);
+        otaProgressPercentView.setTextColor(COLOR_PRIMARY);
+        otaProgressPercentView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams percentLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        percentLp.topMargin = dp(10);
+        card.addView(otaProgressPercentView, percentLp);
+
+        TextView hint = new TextView(this);
+        hint.setText("升级期间请保持手机靠近设备，不要操作其他功能");
+        hint.setTextSize(11);
+        hint.setTextColor(COLOR_MUTED);
+        hint.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = dp(8);
+        card.addView(hint, hintLp);
+    }
+
+    private void showOtaProgressDialog(String status) {
+        lastOtaProgressPercent = 0;
+        runOnUiThread(() -> {
+            if (otaProgressOverlay == null) {
+                return;
+            }
+            otaProgressOverlay.setVisibility(View.VISIBLE);
+            otaProgressOverlay.bringToFront();
+            otaProgressOverlay.requestFocus();
+            if (otaProgressBar != null) {
+                otaProgressBar.setProgress(0);
+            }
+            if (otaProgressPercentView != null) {
+                otaProgressPercentView.setText("0%");
+            }
+            if (otaProgressStatusView != null) {
+                otaProgressStatusView.setText(status);
+            }
+        });
+    }
+
+    private void updateOtaProgressDialog(int percent, String status) {
+        final int clamped = Math.max(0, Math.min(100, percent));
+        runOnUiThread(() -> {
+            if ((otaProgressOverlay == null) ||
+                    (otaProgressOverlay.getVisibility() != View.VISIBLE)) {
+                return;
+            }
+            if (otaProgressBar != null) {
+                otaProgressBar.setProgress(clamped);
+            }
+            if (otaProgressPercentView != null) {
+                otaProgressPercentView.setText(clamped + "%");
+            }
+            if ((status != null) && (otaProgressStatusView != null)) {
+                otaProgressStatusView.setText(status);
+            }
+        });
+    }
+
+    private void hideOtaProgressDialog() {
+        lastOtaProgressPercent = -1;
+        runOnUiThread(() -> {
+            if (otaProgressOverlay != null) {
+                otaProgressOverlay.setVisibility(View.GONE);
+            }
+        });
     }
 
     private void buildDeviceBooksOverlay(FrameLayout rootScreen) {
@@ -2405,6 +2573,9 @@ public class MainActivity extends Activity {
         } catch (SecurityException e) {
             setStatus("Connect permission denied");
             finishBleAction(BLE_ACTION_CONNECT);
+            if (otaReconnectPending) {
+                onOtaReconnectFailed("connect permission denied");
+            }
         }
     }
 
@@ -2524,6 +2695,7 @@ public class MainActivity extends Activity {
             }
             deviceScreensaverActive = false;
             updateEnterScreensaverButtonState();
+            clearCloudDownloadUi();
             if (bookSummaryView != null) {
                 bookSummaryView.setText("连接后自动获取词书列表");
             }
@@ -3116,6 +3288,7 @@ public class MainActivity extends Activity {
     private void failOta(String reason) {
         boolean wasActive = (otaState != OTA_IDLE) && (otaState != OTA_WAITING_REBOOT);
         resetOtaState();
+        hideOtaProgressDialog();
         finishBleAction(BLE_ACTION_OTA);
         appendLog("OTA aborted: " + reason);
         setStatus("固件升级失败: " + reason);
@@ -3149,6 +3322,9 @@ public class MainActivity extends Activity {
         }
         if (target == null) {
             cancelOtaReconnect();
+            hideOtaProgressDialog();
+            setStatus("无法重连设备，请重新搜索设备");
+            showScanningPageAndStart();
             return;
         }
         if (gatt != null) {
@@ -3157,7 +3333,41 @@ public class MainActivity extends Activity {
         }
         appendLog("reconnect after OTA reboot");
         setStatus("正在重新连接升级后的设备...");
+        final int generation = otaReconnectGeneration;
         connect();
+        handler.postDelayed(() -> {
+            if (!otaReconnectPending || (otaReconnectGeneration != generation)) {
+                return;
+            }
+            appendLog("OTA reconnect timeout");
+            otaReconnectAttempts++;
+            if (otaReconnectAttempts >= 3) {
+                appendLog("OTA reconnect failed after retries");
+                onOtaReconnectFailed("timeout");
+            } else {
+                if (gatt != null) {
+                    closeGatt();
+                }
+                setStatus("重新连接失败，正在重试...");
+                updateOtaProgressDialog(100, "设备已重启，正在重新连接（重试 "
+                        + otaReconnectAttempts + "）...");
+                scheduleOtaReconnect(2500);
+            }
+        }, 12000L);
+    }
+
+    private void onOtaReconnectFailed(String reason) {
+        if (!otaReconnectPending) {
+            return;
+        }
+        appendLog("OTA reconnect failed: " + reason);
+        cancelOtaReconnect();
+        hideOtaProgressDialog();
+        setStatus("自动重连失败，请重新搜索设备");
+        if (gatt != null) {
+            closeGatt();
+        }
+        showScanningPageAndStart();
     }
 
     private void pickFirmwareFile() {
@@ -3209,6 +3419,7 @@ public class MainActivity extends Activity {
         appendLog("OTA download: file=" + otaFileName + " bytes=" + payload.length
                 + " crc32=" + String.format(Locale.US, "%08X", otaCrc));
         setStatus("正在准备固件升级（擦除备用区）...");
+        showOtaProgressDialog("正在准备固件升级（擦除备用区）...");
         writeCommand(new byte[]{0x30,
                 (byte) (payload.length & 0xFF),
                 (byte) ((payload.length >> 8) & 0xFF),
@@ -3264,6 +3475,14 @@ public class MainActivity extends Activity {
         int previousOffset = otaOffset;
         otaOffset += otaChunkLength;
         otaChunkInFlight = false;
+        if (otaPayload != null) {
+            int percent = (int) Math.min(99L,
+                    ((long) otaOffset * 100L) / otaPayload.length);
+            if (percent != lastOtaProgressPercent) {
+                lastOtaProgressPercent = percent;
+                updateOtaProgressDialog(percent, "正在传输固件...");
+            }
+        }
         if (((otaOffset / 4096) != (previousOffset / 4096)) ||
                 (otaOffset >= otaPayload.length)) {
             appendLog("OTA uploaded " + otaOffset + "/" + otaPayload.length);
@@ -3555,14 +3774,17 @@ public class MainActivity extends Activity {
 
     private void startBookUpload(ImportedBook book, LoadingButton actionButton) {
         if (book == null) {
+            clearCloudDownloadUi();
             return;
         }
         if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
             setStatus("Not connected");
+            clearCloudDownloadUi();
             return;
         }
         if (isTransferBusy()) {
             setStatus("正在传输中，请稍候");
+            clearCloudDownloadUi();
             return;
         }
         byte[] data;
@@ -3572,10 +3794,15 @@ public class MainActivity extends Activity {
             String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
             appendLog("build package failed: " + message);
             setStatus("无法下载: " + message);
+            clearCloudDownloadUi();
             return;
         }
         if (!beginBleAction(actionButton, BLE_ACTION_BOOK_UPLOAD, 60000L)) {
+            clearCloudDownloadUi();
             return;
+        }
+        if (cloudDownloadBookId != null) {
+            updateCloudDownloadOverlay(5);
         }
         pendingUpload = new PendingUpload();
         pendingUpload.title = book.title;
@@ -3635,6 +3862,7 @@ public class MainActivity extends Activity {
             if (pendingUpload != null) {
                 pendingUpload = null;
                 setStatus("获取存储容量失败");
+                clearCloudDownloadUi();
                 finishBleAction(BLE_ACTION_BOOK_UPLOAD);
                 return;
             }
@@ -3669,6 +3897,7 @@ public class MainActivity extends Activity {
                         + " free=" + storageFree);
                 setStatus("存储空间不足：需要 " + pending.data.length
                         + " 字节，可用 " + storageFree + " 字节");
+                clearCloudDownloadUi();
                 finishBleAction(BLE_ACTION_BOOK_UPLOAD);
             }
             return;
@@ -3908,6 +4137,7 @@ public class MainActivity extends Activity {
         if ((uploadState == UPLOAD_WAIT_END) && (command == 0x91)) {
             uploadState = UPLOAD_IDLE;
             uploadChunkInFlight = false;
+            clearCloudDownloadUi();
             if (status == 0) {
                 setStatus("词书下载完成");
                 appendLog("wordbook upload complete");
@@ -4011,6 +4241,8 @@ public class MainActivity extends Activity {
                 otaPayload = null;
                 appendLog("OTA upload complete, device rebooting");
                 setStatus("固件升级完成，等待设备重启...");
+                lastOtaProgressPercent = 100;
+                updateOtaProgressDialog(100, "升级完成，正在等待设备重启...");
                 cancelOtaReconnect();
                 otaReconnectPending = true;
                 otaReconnectAttempts = 0;
@@ -4334,6 +4566,14 @@ public class MainActivity extends Activity {
         int previousOffset = uploadOffset;
         uploadOffset += uploadChunkLength;
         uploadChunkInFlight = false;
+        if ((cloudDownloadBookId != null) && (uploadPackage != null) &&
+                (uploadPackage.length > 0)) {
+            int percent = 5 + (int) Math.min(95L,
+                    ((long) uploadOffset * 95L) / uploadPackage.length);
+            if (percent > cloudDownloadProgress) {
+                updateCloudDownloadOverlay(percent);
+            }
+        }
         if (((uploadOffset / 4096) != (previousOffset / 4096)) ||
                 (uploadOffset >= uploadPackage.length)) {
             appendLog("uploaded " + uploadOffset + "/" + uploadPackage.length);
@@ -4343,6 +4583,7 @@ public class MainActivity extends Activity {
     }
 
     private void abortUpload(String reason) {
+        clearCloudDownloadUi();
         if (uploadState == UPLOAD_IDLE) {
             finishBleAction(BLE_ACTION_BOOK_UPLOAD);
             return;
@@ -4966,13 +5207,17 @@ public class MainActivity extends Activity {
         LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setClickable(true);
-        cell.setOnClickListener(v -> downloadCloudBookToDevice(book));
         addPressScale(cell);
 
-        FrameLayout cover = createBookCoverView(book.title, colorIndex,
+        final FrameLayout cover = createBookCoverView(book.title, colorIndex,
                 book.imageUrl);
+        cell.setOnClickListener(v -> downloadCloudBookToDevice(book, cover));
         cell.addView(cover, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(132)));
+        if ((cloudDownloadBookId != null) &&
+                cloudDownloadBookId.equals(book.id)) {
+            bindCloudDownloadOverlay(cover, cloudDownloadProgress);
+        }
 
         TextView title = new TextView(this);
         title.setText(book.title);
@@ -5073,6 +5318,88 @@ public class MainActivity extends Activity {
         image.setVisibility(View.GONE);
         image.setImageDrawable(null);
         fallback.setVisibility(View.VISIBLE);
+    }
+
+    private void bindCloudDownloadOverlay(FrameLayout coverBox, int percent) {
+        if (coverBox == null) {
+            return;
+        }
+        LinearLayout overlay = cloudDownloadOverlayView;
+        if ((overlay == null) || (overlay.getParent() != coverBox)) {
+            overlay = new LinearLayout(this);
+            overlay.setOrientation(LinearLayout.VERTICAL);
+            overlay.setGravity(Gravity.CENTER);
+            overlay.setBackground(roundedBackground(0xAA000000, 10f, 0));
+            overlay.setClickable(false);
+
+            ProgressBar bar = new ProgressBar(this, null,
+                    android.R.attr.progressBarStyleHorizontal);
+            bar.setIndeterminate(false);
+            bar.setMax(100);
+            bar.setProgressTintList(
+                    android.content.res.ColorStateList.valueOf(Color.WHITE));
+            bar.setProgressBackgroundTintList(
+                    android.content.res.ColorStateList.valueOf(0x55FFFFFF));
+            LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
+            barLp.leftMargin = dp(12);
+            barLp.rightMargin = dp(12);
+            overlay.addView(bar, barLp);
+
+            TextView percentView = new TextView(this);
+            percentView.setTextSize(13);
+            percentView.setTypeface(Typeface.DEFAULT_BOLD);
+            percentView.setTextColor(Color.WHITE);
+            percentView.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams pctLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            pctLp.topMargin = dp(6);
+            overlay.addView(percentView, pctLp);
+
+            if (overlay.getParent() instanceof ViewGroup) {
+                ((ViewGroup) overlay.getParent()).removeView(overlay);
+            }
+            coverBox.addView(overlay, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            cloudDownloadOverlayView = overlay;
+            cloudDownloadProgressBar = bar;
+            cloudDownloadPercentView = percentView;
+            activeCloudCoverBox = coverBox;
+        }
+        updateCloudDownloadOverlay(percent);
+    }
+
+    private void updateCloudDownloadOverlay(int percent) {
+        final int clamped = Math.max(0, Math.min(100, percent));
+        cloudDownloadProgress = clamped;
+        runOnUiThread(() -> {
+            if (cloudDownloadProgressBar != null) {
+                cloudDownloadProgressBar.setProgress(clamped);
+            }
+            if (cloudDownloadPercentView != null) {
+                cloudDownloadPercentView.setText(clamped + "%");
+            }
+        });
+    }
+
+    private void clearCloudDownloadUi() {
+        cloudDownloadBookId = null;
+        cloudDownloadProgress = 0;
+        final FrameLayout box = activeCloudCoverBox;
+        final LinearLayout overlay = cloudDownloadOverlayView;
+        activeCloudCoverBox = null;
+        cloudDownloadOverlayView = null;
+        cloudDownloadProgressBar = null;
+        cloudDownloadPercentView = null;
+        if ((box != null) && (overlay != null)) {
+            runOnUiThread(() -> {
+                if (overlay.getParent() == box) {
+                    box.removeView(overlay);
+                }
+            });
+        }
     }
 
     private void loadBookCover(ImageView image, TextView fallback,
@@ -5213,7 +5540,8 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void downloadCloudBookToDevice(CloudBook selected) {
+    private void downloadCloudBookToDevice(CloudBook selected,
+                                           FrameLayout coverBox) {
         if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
             setStatus("请先连接设备");
             return;
@@ -5226,6 +5554,9 @@ public class MainActivity extends Activity {
         if (base == null) {
             return;
         }
+        cloudDownloadBookId = selected.id;
+        cloudDownloadProgress = 0;
+        bindCloudDownloadOverlay(coverBox, 0);
         final String url = resolveCloudUrl(base, selected.downloadUrl);
         cloudBusy = true;
         setStatus("正在下载云端词书: " + selected.title);
@@ -5244,8 +5575,10 @@ public class MainActivity extends Activity {
                             + " uid=" + book.uid + " words=" + book.words.size());
                     if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
                         setStatus("设备已断开，无法上传云端词书");
+                        clearCloudDownloadUi();
                         return;
                     }
+                    updateCloudDownloadOverlay(3);
                     startBookUpload(book, null);
                 });
             } catch (Exception e) {
@@ -5256,6 +5589,7 @@ public class MainActivity extends Activity {
                         return;
                     }
                     cloudBusy = false;
+                    clearCloudDownloadUi();
                     appendLog("cloud download failed: " + message);
                     setStatus("云端下载失败: " + message);
                 });
@@ -5265,6 +5599,10 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if ((otaProgressOverlay != null) &&
+                (otaProgressOverlay.getVisibility() == View.VISIBLE)) {
+            return;
+        }
         if ((deviceBooksOverlay != null) &&
                 (deviceBooksOverlay.getVisibility() == View.VISIBLE)) {
             hideOverlays();
