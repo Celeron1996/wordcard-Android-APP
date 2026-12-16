@@ -70,10 +70,13 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -109,8 +112,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.11";
+    private static final String APP_VERSION = "2.12";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -271,6 +273,9 @@ public class MainActivity extends Activity {
     private LoadingButton cloudBookDialogBackButton;
     private CloudBook cloudBookDialogBook;
     private int cloudBookDialogColorIndex;
+    private boolean otaQueryBusy;
+    private volatile int otaDialogToken;
+    private int otaBasePercent;
     private volatile int cloudBookDialogToken;
     private volatile int cloudBookDialogProgressSent;
     private volatile boolean cloudBookDownloading;
@@ -418,6 +423,14 @@ public class MainActivity extends Activity {
     private static class AppUpdateInfo {
         int versionCode;
         String versionName;
+        long sizeBytes;
+        String sha256;
+        String notes;
+        String downloadUrl;
+    }
+
+    private static class FirmwareInfo {
+        String version;
         long sizeBytes;
         String sha256;
         String notes;
@@ -1115,12 +1128,12 @@ public class MainActivity extends Activity {
             otaSummaryView.setTextSize(13);
             otaSummaryView.setTextColor(COLOR_TEXT);
             otaCard.addView(otaSummaryView);
-            addHint(otaCard, "选择固件工程编译生成的 wordcard.bin（最大 160 KB）。"
-                    + "设备端 CRC32 校验后写入备用 Bank，由 Bootloader 校验并重启；"
+            addHint(otaCard, "从云端查询最新固件并升级（最大 160 KB）：先下载到手机本地并校验，"
+                    + "再通过 BLE 写入设备备用 Bank，由 Bootloader 校验并重启；"
                     + "失败或断电保留原固件。");
             LinearLayout otaRow = addButtonRow(otaCard);
-            otaUpgradeButton = addRowButton(otaRow, "选择固件并升级",
-                    BUTTON_PRIMARY, v -> pickFirmwareFile());
+            otaUpgradeButton = addRowButton(otaRow, "查询固件升级",
+                    BUTTON_PRIMARY, v -> queryFirmwareUpgrade());
             readFwButton = addRowButton(otaRow, "读取固件版本",
                     BUTTON_SECONDARY, v -> readFirmwareVersion());
         }
@@ -1813,8 +1826,11 @@ public class MainActivity extends Activity {
         card.addView(hint, hintLp);
     }
 
-    private void showOtaProgressDialog(String status) {
+    private int showOtaProgressDialog(String status) {
+        otaDialogToken++;
+        final int token = otaDialogToken;
         lastOtaProgressPercent = 0;
+        otaBasePercent = 0;
         runOnUiThread(() -> {
             if (otaProgressOverlay == null) {
                 return;
@@ -1832,6 +1848,7 @@ public class MainActivity extends Activity {
                 otaProgressStatusView.setText(status);
             }
         });
+        return token;
     }
 
     private void updateOtaProgressDialog(int percent, String status) {
@@ -1854,7 +1871,9 @@ public class MainActivity extends Activity {
     }
 
     private void hideOtaProgressDialog() {
+        otaDialogToken++;
         lastOtaProgressPercent = -1;
+        otaBasePercent = 0;
         runOnUiThread(() -> {
             if (otaProgressOverlay != null) {
                 otaProgressOverlay.setVisibility(View.GONE);
@@ -3492,41 +3511,365 @@ public class MainActivity extends Activity {
         showScanningPageAndStart();
     }
 
-    private void pickFirmwareFile() {
-        if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
+    private static int versionPart(String[] parts, int index) {
+        if ((parts == null) || (index >= parts.length)) {
+            return 0;
+        }
+        String value = parts[index].trim().replaceAll("[^0-9]", "");
+        if (value.isEmpty()) {
+            return 0;
+        }
+        try {
+            return Integer.parseInt(value);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private static int compareFirmwareVersions(String left, String right) {
+        String[] lp = (left == null ? "" : left.trim()).split("\\.");
+        String[] rp = (right == null ? "" : right.trim()).split("\\.");
+        for (int i = 0; i < 3; i++) {
+            int l = versionPart(lp, i);
+            int r = versionPart(rp, i);
+            if (l != r) {
+                return (l < r) ? -1 : 1;
+            }
+        }
+        return 0;
+    }
+
+    private static FirmwareInfo parseFirmwareInfo(String jsonText) throws Exception {
+        JSONObject obj = new JSONObject(jsonText);
+        FirmwareInfo info = new FirmwareInfo();
+        info.version = obj.optString("version", "").trim();
+        if (!info.version.matches("^\\d+\\.\\d+\\.\\d+$")) {
+            throw new IllegalArgumentException("响应缺少有效的固件版本号");
+        }
+        info.sizeBytes = obj.optLong("size_bytes", 0L);
+        info.sha256 = obj.optString("sha256", "").trim();
+        info.notes = obj.optString("notes", "").trim();
+        info.downloadUrl = obj.optString("download_url", "").trim();
+        if (info.downloadUrl.isEmpty()) {
+            throw new IllegalArgumentException("响应缺少 download_url");
+        }
+        return info;
+    }
+
+    private static String sha256Hex(byte[] data) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(data);
+        StringBuilder builder = new StringBuilder(hash.length * 2);
+        for (byte b : hash) {
+            builder.append(String.format(Locale.US, "%02x", b & 0xFF));
+        }
+        return builder.toString();
+    }
+
+    private void queryFirmwareUpgrade() {
+        if (otaQueryBusy) {
+            setStatus("正在查询固件升级，请稍候");
+            return;
+        }
+        if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
             setStatus("请先连接设备");
             return;
         }
-        if (isTransferBusy()) {
-            setStatus("正在传输中，请稍候");
+        if (isTransferBusy() || (activeBleKind != BLE_ACTION_NONE)) {
+            setStatus("正在与设备通信，请稍候");
             return;
         }
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
+        if ((deviceFwVersion == null) || deviceFwVersion.isEmpty()) {
+            setStatus("尚未读取设备固件版本，请稍候重试");
+            return;
+        }
+        final String base = getCloudBaseUrl();
+        if (base == null) {
+            return;
+        }
+        otaQueryBusy = true;
+        if (otaUpgradeButton != null) {
+            otaUpgradeButton.setLoading(true);
+        }
+        setStatus("正在查询固件升级...");
+        final String checkUrl = resolveCloudUrl(base, "/api/firmware/latest");
+        appendLog("firmware update check: GET " + checkUrl);
+        cloudExecutor.execute(() -> {
+            try {
+                byte[] body = httpGetBytes(checkUrl, 64 * 1024);
+                final FirmwareInfo info = parseFirmwareInfo(
+                        new String(body, StandardCharsets.UTF_8));
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    otaQueryBusy = false;
+                    if (otaUpgradeButton != null) {
+                        otaUpgradeButton.setLoading(false);
+                    }
+                    if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
+                        setStatus("设备已断开");
+                        return;
+                    }
+                    String current = deviceFwVersion;
+                    if (compareFirmwareVersions(info.version, current) > 0) {
+                        appendLog("firmware update available: latest=" + info.version
+                                + " current=" + current + " size=" + info.sizeBytes
+                                + " sha256=" + info.sha256);
+                        setStatus("发现新固件 v" + info.version + "，确认后开始升级");
+                        showFirmwareUpdateConfirmDialog(info, current);
+                    } else {
+                        appendLog("firmware already latest: current=" + current
+                                + " latest=" + info.version);
+                        setStatus("当前固件已是最新版本 v" + current);
+                        new AlertDialog.Builder(this)
+                                .setTitle("固件已是最新")
+                                .setMessage("设备当前固件：v" + current
+                                        + "\n云端最新固件：v" + info.version
+                                        + "\n无需升级。")
+                                .setPositiveButton("知道了", null)
+                                .show();
+                    }
+                });
+            } catch (Exception e) {
+                final String message = (e.getMessage() != null)
+                        ? e.getMessage() : e.toString();
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    otaQueryBusy = false;
+                    if (otaUpgradeButton != null) {
+                        otaUpgradeButton.setLoading(false);
+                    }
+                    appendLog("firmware update check failed: " + message);
+                    setStatus("查询固件升级失败: " + message);
+                    new AlertDialog.Builder(this)
+                            .setTitle("查询固件升级失败")
+                            .setMessage(message)
+                            .setPositiveButton("知道了", null)
+                            .show();
+                });
+            }
+        });
+    }
+
+    private void showFirmwareUpdateConfirmDialog(final FirmwareInfo info,
+                                                 String currentVersion) {
+        StringBuilder message = new StringBuilder();
+        message.append("设备当前版本：v").append(currentVersion)
+                .append("\n云端最新版本：v").append(info.version);
+        if (info.sizeBytes > 0) {
+            message.append("\n固件大小：").append(formatBytes(info.sizeBytes));
+        }
+        if (!info.notes.isEmpty()) {
+            message.append("\n更新说明：").append(info.notes);
+        }
+        message.append("\n\n点击“开始升级”后，会先把固件从云端下载到手机本地并校验，"
+                + "再通过 BLE 写入设备。升级期间请保持手机靠近设备，不要断开连接或断电，"
+                + "完成后设备自动重启并重连。");
+        new AlertDialog.Builder(this)
+                .setTitle("发现新固件")
+                .setMessage(message.toString())
+                .setPositiveButton("开始升级", (dialog, which) ->
+                        beginFirmwareServerUpgrade(info))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void beginFirmwareServerUpgrade(final FirmwareInfo info) {
+        if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
+            setStatus("请先连接设备");
+            return;
+        }
+        if (isTransferBusy() || (activeBleKind != BLE_ACTION_NONE)) {
+            setStatus("正在与设备通信，请稍候");
+            return;
+        }
+        final String base = getCloudBaseUrl();
+        if (base == null) {
+            return;
+        }
+        if ((info.sizeBytes > 0) && (info.sizeBytes > otaMaxSize)) {
+            new AlertDialog.Builder(this)
+                    .setTitle("固件文件过大")
+                    .setMessage("云端固件大小 " + formatBytes(info.sizeBytes)
+                            + " 超过设备允许的最大 OTA 大小 " + formatBytes(otaMaxSize)
+                            + "，无法升级。")
+                    .setPositiveButton("知道了", null)
+                    .show();
+            return;
+        }
+        final String url = resolveCloudUrl(base, info.downloadUrl);
+        final int dialogToken = showOtaProgressDialog("正在从服务器下载固件...");
+        otaBasePercent = 0;
+        final int maxSize = otaMaxSize;
+        appendLog("firmware download: GET " + url + " size=" + info.sizeBytes
+                + " sha256=" + info.sha256);
+        cloudExecutor.execute(() -> {
+            final File target = new File(getCacheDir(), "wordcard-firmware-update.bin");
+            try {
+                final byte[] data = downloadFirmwareToFile(url, target, info,
+                        dialogToken, maxSize);
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    if (dialogToken != otaDialogToken) {
+                        return;
+                    }
+                    if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
+                        hideOtaProgressDialog();
+                        setStatus("设备已断开，升级已取消");
+                        return;
+                    }
+                    CRC32 crc = new CRC32();
+                    crc.update(data);
+                    final long crcValue = crc.getValue() & 0xFFFFFFFFL;
+                    final String crcText = String.format(Locale.US, "%08X", crcValue);
+                    appendLog("firmware downloaded: file=" + target.getAbsolutePath()
+                            + " bytes=" + data.length + " crc32=" + crcText);
+                    updateOtaProgressDialog(28, "固件下载完成，正在准备升级...");
+                    otaBasePercent = 30;
+                    startOtaUpload("wordcard-" + info.version + ".bin", data, crcValue);
+                });
+            } catch (Exception e) {
+                final String message = (e.getMessage() != null)
+                        ? e.getMessage() : e.toString();
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    if (dialogToken != otaDialogToken) {
+                        return;
+                    }
+                    hideOtaProgressDialog();
+                    appendLog("firmware download failed: " + message);
+                    setStatus("固件下载失败: " + message);
+                    new AlertDialog.Builder(this)
+                            .setTitle("固件下载失败")
+                            .setMessage(message)
+                            .setPositiveButton("知道了", null)
+                            .show();
+                });
+            }
+        });
+    }
+
+    private byte[] downloadFirmwareToFile(String url, File target,
+                                          FirmwareInfo info, int dialogToken,
+                                          int maxSize) throws Exception {
+        HttpURLConnection conn = null;
+        InputStream stream = null;
+        FileOutputStream fileOut = null;
         try {
-            startActivityForResult(intent, REQ_PICK_FIRMWARE);
-        } catch (Exception e) {
-            appendLog("open firmware picker failed: " + e);
-            setStatus("无法打开文件选择器");
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(CLOUD_HTTP_TIMEOUT_MS);
+            conn.setReadTimeout(30000);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/octet-stream");
+            conn.setUseCaches(false);
+            int code = conn.getResponseCode();
+            if ((code < 200) || (code >= 300)) {
+                stream = conn.getErrorStream();
+                byte[] errBody = readStreamBounded(stream, 4096);
+                String text = new String(errBody, StandardCharsets.UTF_8).trim();
+                if (text.length() > 160) {
+                    text = text.substring(0, 160);
+                }
+                throw new IllegalStateException("HTTP " + code
+                        + (text.isEmpty() ? "" : (": " + text)));
+            }
+            long contentLength = conn.getContentLengthLong();
+            long total = (contentLength > 0) ? contentLength : info.sizeBytes;
+            if ((total > 0) && (total > maxSize)) {
+                throw new IllegalArgumentException("固件超过设备最大 OTA 大小 "
+                        + formatBytes(maxSize));
+            }
+            stream = conn.getInputStream();
+            fileOut = new FileOutputStream(target, false);
+            ByteArrayOutputStream dataOut = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            int totalRead = 0;
+            int lastPercent = -1;
+            while ((read = stream.read(buffer)) > 0) {
+                if (dialogToken != otaDialogToken) {
+                    throw new IllegalStateException("升级已取消");
+                }
+                if ((totalRead + read) > maxSize) {
+                    throw new IllegalArgumentException("固件超过设备最大 OTA 大小 "
+                            + formatBytes(maxSize));
+                }
+                dataOut.write(buffer, 0, read);
+                fileOut.write(buffer, 0, read);
+                totalRead += read;
+                if (total > 0) {
+                    int percent = (int) Math.min(25L,
+                            ((long) totalRead * 25L) / total);
+                    if (percent != lastPercent) {
+                        lastPercent = percent;
+                        updateOtaProgressDialog(percent, "正在从服务器下载固件...");
+                    }
+                }
+            }
+            fileOut.flush();
+            if ((contentLength > 0) && (totalRead != contentLength)) {
+                throw new IllegalStateException("固件下载不完整");
+            }
+            if ((info.sizeBytes > 0) && (totalRead != info.sizeBytes)) {
+                throw new IllegalStateException("固件大小与服务器不一致");
+            }
+            byte[] data = dataOut.toByteArray();
+            if (data.length < 64) {
+                throw new IllegalArgumentException("固件文件过小");
+            }
+            if (info.sha256.matches("^[0-9a-fA-F]{64}$")) {
+                String actual = sha256Hex(data);
+                if (!actual.equalsIgnoreCase(info.sha256)) {
+                    throw new IllegalStateException("固件 SHA256 校验失败");
+                }
+            }
+            if (dialogToken != otaDialogToken) {
+                throw new IllegalStateException("升级已取消");
+            }
+            updateOtaProgressDialog(25, "固件下载完成，正在校验...");
+            return data;
+        } finally {
+            if (fileOut != null) {
+                try {
+                    fileOut.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (stream != null) {
+                try {
+                    stream.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (conn != null) {
+                conn.disconnect();
+            }
         }
     }
 
     private void startOtaUpload(String fileName, byte[] payload, long crcValue) {
         if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
-            setStatus("Not connected");
+            failOta("设备已断开");
             return;
         }
         if (isTransferBusy()) {
-            setStatus("正在传输中，请稍候");
+            failOta("正在传输中，请稍候");
             return;
         }
         if ((payload == null) || (payload.length < 64) ||
                 (payload.length > otaMaxSize)) {
-            setStatus("固件文件大小无效");
+            failOta("固件文件大小无效");
             return;
         }
         if (!beginBleAction(otaUpgradeButton, BLE_ACTION_OTA, 60000L)) {
+            failOta("设备正忙，请稍候重试");
             return;
         }
         otaPayload = payload;
@@ -3541,7 +3884,8 @@ public class MainActivity extends Activity {
         appendLog("OTA download: file=" + otaFileName + " bytes=" + payload.length
                 + " crc32=" + String.format(Locale.US, "%08X", otaCrc));
         setStatus("正在准备固件升级（擦除备用区）...");
-        showOtaProgressDialog("正在准备固件升级（擦除备用区）...");
+        lastOtaProgressPercent = otaBasePercent;
+        updateOtaProgressDialog(otaBasePercent, "正在准备固件升级（擦除备用区）...");
         writeCommand(new byte[]{0x30,
                 (byte) (payload.length & 0xFF),
                 (byte) ((payload.length >> 8) & 0xFF),
@@ -3598,8 +3942,9 @@ public class MainActivity extends Activity {
         otaOffset += otaChunkLength;
         otaChunkInFlight = false;
         if (otaPayload != null) {
-            int percent = (int) Math.min(99L,
-                    ((long) otaOffset * 100L) / otaPayload.length);
+            int span = Math.max(1, 99 - otaBasePercent);
+            int percent = otaBasePercent + (int) Math.min((long) span,
+                    ((long) otaOffset * span) / otaPayload.length);
             if (percent != lastOtaProgressPercent) {
                 lastOtaProgressPercent = percent;
                 updateOtaProgressDialog(percent, "正在传输固件...");
@@ -5015,37 +5360,6 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        if (requestCode == REQ_PICK_FIRMWARE) {
-            try {
-                final byte[] firmware = readBytesFromUri(uri, otaMaxSize);
-                if (firmware.length < 64) {
-                    throw new IllegalArgumentException("固件文件过小");
-                }
-                CRC32 crc = new CRC32();
-                crc.update(firmware);
-                final long crcValue = crc.getValue() & 0xFFFFFFFFL;
-                final String firmwareName = getDisplayName(uri);
-                final String crcText = String.format(Locale.US, "%08X", crcValue);
-                appendLog("firmware: file=" + firmwareName + " bytes=" + firmware.length
-                        + " crc32=" + crcText);
-                new AlertDialog.Builder(this)
-                        .setTitle("确认固件升级")
-                        .setMessage("文件：" + firmwareName
-                                + "\n大小：" + firmware.length + " 字节"
-                                + "\nCRC32：" + crcText
-                                + "\n\n升级期间请保持手机靠近设备，不要断开连接或断电。"
-                                + "设备端会校验 CRC32 并写入备用 Bank，完成后自动重启。")
-                        .setPositiveButton("开始升级", (dialog, which) ->
-                                startOtaUpload(firmwareName, firmware, crcValue))
-                        .setNegativeButton("取消", null)
-                        .show();
-            } catch (Exception e) {
-                String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
-                appendLog("load firmware failed: " + message);
-                setStatus("读取固件失败: " + message);
-            }
-            return;
-        }
         if ((requestCode != REQ_PICK_JSON) && (requestCode != REQ_PICK_CSV)) {
             return;
         }
@@ -5397,7 +5711,7 @@ public class MainActivity extends Activity {
 
         final FrameLayout cover = createBookCoverView(book.title, colorIndex,
                 book.imageUrl);
-        cell.setOnClickListener(v -> showCloudBookDialog(book, colorIndex));
+        cell.setOnClickListener(v -> onCloudBookCardClicked(book, colorIndex));
         cell.addView(cover, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(132)));
         if (isCloudBookDownloaded(book)) {
@@ -5523,6 +5837,18 @@ public class MainActivity extends Activity {
         }
         String uid = book.uid.trim();
         return !uid.isEmpty() && deviceBookUids.contains(uid);
+    }
+
+    private void onCloudBookCardClicked(CloudBook book, int colorIndex) {
+        if (isCloudBookDownloaded(book)) {
+            new AlertDialog.Builder(this)
+                    .setTitle("已下载")
+                    .setMessage("《" + book.title + "》已经下载到设备，无需重复下载。")
+                    .setPositiveButton("知道了", null)
+                    .show();
+            return;
+        }
+        showCloudBookDialog(book, colorIndex);
     }
 
     private void showCloudBookDialog(CloudBook book, int colorIndex) {
@@ -5699,6 +6025,10 @@ public class MainActivity extends Activity {
     private void startCloudBookDownloadFromDialog() {
         if (cloudBookDownloading || cloudBookDialogFinishing ||
                 (cloudBookDialogBook == null)) {
+            return;
+        }
+        if (isCloudBookDownloaded(cloudBookDialogBook)) {
+            setCloudBookDialogStatus("该词书已下载，不能重复下载", COLOR_DANGER);
             return;
         }
         if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
