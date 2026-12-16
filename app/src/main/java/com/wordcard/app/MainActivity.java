@@ -86,7 +86,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "1.4";
+    private static final String APP_VERSION = "1.5";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
 
     private static final int MAX_TOTAL_WORDS = 8192;
@@ -202,6 +202,8 @@ public class MainActivity extends Activity {
     private boolean otaBeginWritten;
     private boolean otaBeginResponse;
     private boolean otaReconnectPending;
+    private int otaReconnectAttempts;
+    private int otaReconnectGeneration;
     private String deviceFwVersion = "";
     private int otaMaxSize = OTA_MAX_SIZE_DEFAULT;
 
@@ -250,6 +252,10 @@ public class MainActivity extends Activity {
                 return;
             }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                if (servicesRequested) {
+                    appendLog("duplicate connected callback ignored");
+                    return;
+                }
                 setStatus("Connected, discovering services...");
                 appendLog("GATT connected, status=" + status);
                 currentMtu = 23;
@@ -261,12 +267,33 @@ public class MainActivity extends Activity {
                     appendLog("discoverServices: " + e);
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                boolean otaRebootWait = otaReconnectPending &&
+                        (otaState == OTA_WAITING_REBOOT);
+                boolean otaRetry = otaReconnectPending && !otaRebootWait;
                 if ((otaState != OTA_IDLE) && (otaState != OTA_WAITING_REBOOT)) {
                     appendLog("OTA interrupted by disconnect");
                 }
                 setStatus("Disconnected, status=" + status);
                 appendLog("GATT disconnected, status=" + status);
                 closeGatt();
+                if (otaRebootWait) {
+                    appendLog("device rebooted, scheduling reconnect");
+                    setStatus("设备已重启，正在重新连接...");
+                    otaReconnectAttempts = 0;
+                    scheduleOtaReconnect(2000);
+                } else if (otaRetry) {
+                    otaReconnectAttempts++;
+                    if (otaReconnectAttempts >= 3) {
+                        appendLog("OTA reconnect failed after retries");
+                        cancelOtaReconnect();
+                        setStatus("自动重连失败，请点击“扫描并连接”");
+                    } else {
+                        appendLog("OTA reconnect failed, retry "
+                                + otaReconnectAttempts);
+                        setStatus("重新连接失败，正在重试...");
+                        scheduleOtaReconnect(2500);
+                    }
+                }
             }
         }
 
@@ -421,6 +448,10 @@ public class MainActivity extends Activity {
         if (ch == null) {
             setStatus("Ready: notifications enabled");
             appendLog("READY");
+            if (otaReconnectPending) {
+                appendLog("OTA reconnect complete");
+                cancelOtaReconnect();
+            }
             updateDeviceSummary("已连接，正在读取设备状态...");
             if (gatt != null) {
                 try {
@@ -487,7 +518,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        otaReconnectPending = false;
+        cancelOtaReconnect();
         handler.removeCallbacksAndMessages(null);
         stopScan();
         closeGatt();
@@ -531,7 +562,7 @@ public class MainActivity extends Activity {
         addWeightedButton(connRow, "扫描并连接", v -> startScan());
         addWeightedButton(connRow, "重新连接", v -> connect());
         addWeightedButton(connRow, "断开", v -> {
-            otaReconnectPending = false;
+            cancelOtaReconnect();
             closeGatt();
         });
 
@@ -826,7 +857,7 @@ public class MainActivity extends Activity {
             setStatus("BLE scanner unavailable");
             return;
         }
-        otaReconnectPending = false;
+        cancelOtaReconnect();
         closeGatt();
         target = null;
         scanning = true;
@@ -1182,14 +1213,36 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void cancelOtaReconnect() {
+        otaReconnectPending = false;
+        otaReconnectAttempts = 0;
+        otaReconnectGeneration++;
+    }
+
+    private void scheduleOtaReconnect(long delayMs) {
+        if (!otaReconnectPending) {
+            return;
+        }
+        final int generation = ++otaReconnectGeneration;
+        handler.postDelayed(() -> {
+            if (generation != otaReconnectGeneration || !otaReconnectPending) {
+                return;
+            }
+            reconnectAfterOta();
+        }, delayMs);
+    }
+
     private void reconnectAfterOta() {
         if (!otaReconnectPending) {
             return;
         }
-        otaReconnectPending = false;
-        resetOtaState();
         if (target == null) {
+            cancelOtaReconnect();
             return;
+        }
+        if (gatt != null) {
+            appendLog("closing old link before OTA reconnect");
+            closeGatt();
         }
         appendLog("reconnect after OTA reboot");
         setStatus("正在重新连接升级后的设备...");
@@ -2000,9 +2053,13 @@ public class MainActivity extends Activity {
                 otaChunkInFlight = false;
                 otaPayload = null;
                 appendLog("OTA upload complete, device rebooting");
-                setStatus("固件升级完成，设备重启中...");
+                setStatus("固件升级完成，等待设备重启...");
+                cancelOtaReconnect();
                 otaReconnectPending = true;
-                handler.postDelayed(this::reconnectAfterOta, 3500);
+                otaReconnectAttempts = 0;
+                // Fallback if Android does not deliver the old link's
+                // supervision-timeout disconnect event.
+                scheduleOtaReconnect(8000);
             } else {
                 failOta("device rejected firmware status=" + status);
             }
