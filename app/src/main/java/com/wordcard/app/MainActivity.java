@@ -104,7 +104,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.2";
+    private static final String APP_VERSION = "2.3";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -398,7 +398,7 @@ public class MainActivity extends Activity {
                     rememberDeviceName(deviceName, address);
                 }
                 persistDeviceConnection();
-                showConnectedPages();
+                handler.post(MainActivity.this::showConnectedPages);
                 try {
                     g.discoverServices();
                 } catch (SecurityException e) {
@@ -1723,6 +1723,10 @@ public class MainActivity extends Activity {
     }
 
     private void showScanningPageAndStart() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread(this::showScanningPageAndStart);
+            return;
+        }
         if (scanPage == null) {
             return;
         }
@@ -1963,6 +1967,10 @@ public class MainActivity extends Activity {
     }
 
     private void showConnectedPages() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread(this::showConnectedPages);
+            return;
+        }
         if (scanPage != null) {
             scanPage.setVisibility(View.GONE);
         }
