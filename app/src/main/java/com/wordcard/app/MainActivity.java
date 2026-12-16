@@ -110,7 +110,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "2.10";
+    private static final String APP_VERSION = "2.11";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -258,12 +258,24 @@ public class MainActivity extends Activity {
     private final List<CloudBook> cloudBooks = new ArrayList<>();
     private final Set<String> expandedCloudCategories = new HashSet<>();
     private boolean cloudBusy;
-    private String cloudDownloadBookId;
-    private volatile int cloudDownloadProgress;
-    private FrameLayout activeCloudCoverBox;
-    private LinearLayout cloudDownloadOverlayView;
-    private ProgressBar cloudDownloadProgressBar;
-    private TextView cloudDownloadPercentView;
+    private final Set<String> deviceBookUids = new HashSet<>();
+    private FrameLayout cloudBookDialogOverlay;
+    private FrameLayout cloudBookDialogCoverHolder;
+    private TextView cloudBookDialogTitle;
+    private TextView cloudBookDialogInfo;
+    private TextView cloudBookDialogStatus;
+    private LinearLayout cloudBookDialogProgressRow;
+    private ProgressBar cloudBookDialogProgressBar;
+    private TextView cloudBookDialogPercent;
+    private LoadingButton cloudBookDialogDownloadButton;
+    private LoadingButton cloudBookDialogBackButton;
+    private CloudBook cloudBookDialogBook;
+    private int cloudBookDialogColorIndex;
+    private volatile int cloudBookDialogToken;
+    private volatile int cloudBookDialogProgressSent;
+    private volatile boolean cloudBookDownloading;
+    private volatile boolean cloudBookDialogFinishing;
+    private String cloudBookDownloadUid = "";
     private FrameLayout otaProgressOverlay;
     private ProgressBar otaProgressBar;
     private TextView otaProgressPercentView;
@@ -1269,6 +1281,7 @@ public class MainActivity extends Activity {
         buildAppUpdateOverlay(rootScreen);
         buildDebugOverlay(rootScreen);
         buildDeviceBooksOverlay(rootScreen);
+        buildCloudBookDialogOverlay(rootScreen);
         buildOtaProgressOverlay(rootScreen);
     }
 
@@ -1608,6 +1621,111 @@ public class MainActivity extends Activity {
                 v -> copyLog());
         addRowButton(logButtons, "清空日志", BUTTON_SECONDARY,
                 v -> logView.setText(""));
+    }
+
+    private void buildCloudBookDialogOverlay(FrameLayout rootScreen) {
+        cloudBookDialogOverlay = new FrameLayout(this);
+        cloudBookDialogOverlay.setBackgroundColor(0xB3000000);
+        cloudBookDialogOverlay.setClickable(true);
+        cloudBookDialogOverlay.setFocusable(true);
+        cloudBookDialogOverlay.setVisibility(View.GONE);
+        cloudBookDialogOverlay.setOnClickListener(v -> {
+            /* Modal dialog: taps outside the card are consumed. */
+        });
+        rootScreen.addView(cloudBookDialogOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(roundedBackground(COLOR_CARD, 16f, COLOR_BORDER));
+        card.setPadding(dp(18), dp(16), dp(18), dp(14));
+        card.setElevation(dp(8));
+        card.setClickable(true);
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.gravity = Gravity.CENTER;
+        cardLp.leftMargin = dp(26);
+        cardLp.rightMargin = dp(26);
+        cloudBookDialogOverlay.addView(card, cardLp);
+
+        cloudBookDialogCoverHolder = new FrameLayout(this);
+        card.addView(cloudBookDialogCoverHolder, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(156)));
+
+        cloudBookDialogTitle = new TextView(this);
+        cloudBookDialogTitle.setTextSize(18);
+        cloudBookDialogTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        cloudBookDialogTitle.setTextColor(COLOR_TEXT);
+        cloudBookDialogTitle.setGravity(Gravity.CENTER);
+        cloudBookDialogTitle.setMaxLines(2);
+        cloudBookDialogTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.topMargin = dp(12);
+        card.addView(cloudBookDialogTitle, titleLp);
+
+        cloudBookDialogInfo = new TextView(this);
+        cloudBookDialogInfo.setTextSize(13);
+        cloudBookDialogInfo.setTextColor(COLOR_MUTED);
+        cloudBookDialogInfo.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        infoLp.topMargin = dp(6);
+        card.addView(cloudBookDialogInfo, infoLp);
+
+        cloudBookDialogStatus = new TextView(this);
+        cloudBookDialogStatus.setTextSize(12);
+        cloudBookDialogStatus.setTextColor(COLOR_MUTED);
+        cloudBookDialogStatus.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.topMargin = dp(8);
+        card.addView(cloudBookDialogStatus, statusLp);
+
+        cloudBookDialogProgressRow = new LinearLayout(this);
+        cloudBookDialogProgressRow.setOrientation(LinearLayout.HORIZONTAL);
+        cloudBookDialogProgressRow.setGravity(Gravity.CENTER_VERTICAL);
+        cloudBookDialogProgressRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams progressRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        progressRowLp.topMargin = dp(10);
+        card.addView(cloudBookDialogProgressRow, progressRowLp);
+
+        cloudBookDialogProgressBar = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        cloudBookDialogProgressBar.setIndeterminate(false);
+        cloudBookDialogProgressBar.setMax(100);
+        cloudBookDialogProgressBar.setProgress(0);
+        cloudBookDialogProgressBar.setProgressTintList(
+                android.content.res.ColorStateList.valueOf(COLOR_PRIMARY));
+        cloudBookDialogProgressBar.setProgressBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(0xFFE5E7EB));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                0, dp(8), 1f);
+        cloudBookDialogProgressRow.addView(cloudBookDialogProgressBar, barLp);
+
+        cloudBookDialogPercent = new TextView(this);
+        cloudBookDialogPercent.setText("0%");
+        cloudBookDialogPercent.setTextSize(13);
+        cloudBookDialogPercent.setTypeface(Typeface.DEFAULT_BOLD);
+        cloudBookDialogPercent.setTextColor(COLOR_PRIMARY);
+        cloudBookDialogPercent.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams pctLp = new LinearLayout.LayoutParams(
+                dp(52), ViewGroup.LayoutParams.WRAP_CONTENT);
+        pctLp.leftMargin = dp(8);
+        cloudBookDialogProgressRow.addView(cloudBookDialogPercent, pctLp);
+
+        LinearLayout buttonRow = addButtonRow(card);
+        cloudBookDialogDownloadButton = addRowButton(buttonRow, "下载词书",
+                BUTTON_PRIMARY, v -> startCloudBookDownloadFromDialog());
+        cloudBookDialogBackButton = addRowButton(buttonRow, "返回",
+                BUTTON_SECONDARY, v -> closeCloudBookDialog());
     }
 
     private void buildOtaProgressOverlay(FrameLayout rootScreen) {
@@ -2695,7 +2813,8 @@ public class MainActivity extends Activity {
             }
             deviceScreensaverActive = false;
             updateEnterScreensaverButtonState();
-            clearCloudDownloadUi();
+            forceCloseCloudBookDialog();
+            deviceBookUids.clear();
             if (bookSummaryView != null) {
                 bookSummaryView.setText("连接后自动获取词书列表");
             }
@@ -2925,6 +3044,9 @@ public class MainActivity extends Activity {
         switch (kind) {
             case BLE_ACTION_BOOK_UPLOAD:
                 pendingUpload = null;
+                if (cloudBookDownloading) {
+                    failCloudBookDownload(cloudBookDialogToken, "下载超时，请重试");
+                }
                 abortUpload("设备响应超时");
                 setStatus("词书上传超时，请重试");
                 break;
@@ -3772,19 +3894,24 @@ public class MainActivity extends Activity {
         return packed;
     }
 
+    private void failBookUpload(String message) {
+        setStatus(message);
+        if (cloudBookDownloading) {
+            failCloudBookDownload(cloudBookDialogToken, message);
+        }
+    }
+
     private void startBookUpload(ImportedBook book, LoadingButton actionButton) {
         if (book == null) {
-            clearCloudDownloadUi();
+            failBookUpload("没有词书数据");
             return;
         }
         if ((gatt == null) || (dataChar == null) || (cmdChar == null)) {
-            setStatus("Not connected");
-            clearCloudDownloadUi();
+            failBookUpload("设备已断开，无法下载词书");
             return;
         }
         if (isTransferBusy()) {
-            setStatus("正在传输中，请稍候");
-            clearCloudDownloadUi();
+            failBookUpload("正在传输中，请稍候");
             return;
         }
         byte[] data;
@@ -3793,16 +3920,16 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             String message = (e.getMessage() != null) ? e.getMessage() : e.toString();
             appendLog("build package failed: " + message);
-            setStatus("无法下载: " + message);
-            clearCloudDownloadUi();
+            failBookUpload("无法下载: " + message);
             return;
         }
         if (!beginBleAction(actionButton, BLE_ACTION_BOOK_UPLOAD, 60000L)) {
-            clearCloudDownloadUi();
+            failBookUpload("正在与设备通信，请稍候");
             return;
         }
-        if (cloudDownloadBookId != null) {
-            updateCloudDownloadOverlay(5);
+        if (cloudBookDownloading) {
+            updateCloudBookDialogProgress(cloudBookDialogToken, 5,
+                    "正在检查设备存储空间...");
         }
         pendingUpload = new PendingUpload();
         pendingUpload.title = book.title;
@@ -3861,9 +3988,13 @@ public class MainActivity extends Activity {
             appendLog("storage info failed status=" + status);
             if (pendingUpload != null) {
                 pendingUpload = null;
-                setStatus("获取存储容量失败");
-                clearCloudDownloadUi();
-                finishBleAction(BLE_ACTION_BOOK_UPLOAD);
+                if (cloudBookDownloading) {
+                    setStatus("获取存储容量失败");
+                    failCloudBookDownload(cloudBookDialogToken, "获取设备存储容量失败");
+                } else {
+                    setStatus("获取存储容量失败");
+                    finishBleAction(BLE_ACTION_BOOK_UPLOAD);
+                }
                 return;
             }
             if (storageThenList) {
@@ -3897,8 +4028,13 @@ public class MainActivity extends Activity {
                         + " free=" + storageFree);
                 setStatus("存储空间不足：需要 " + pending.data.length
                         + " 字节，可用 " + storageFree + " 字节");
-                clearCloudDownloadUi();
-                finishBleAction(BLE_ACTION_BOOK_UPLOAD);
+                if (cloudBookDownloading) {
+                    failCloudBookDownload(cloudBookDialogToken,
+                            "存储空间不足，请删除其他词书后重试", true,
+                            pending.data.length, storageFree);
+                } else {
+                    finishBleAction(BLE_ACTION_BOOK_UPLOAD);
+                }
             }
             return;
         }
@@ -4137,14 +4273,22 @@ public class MainActivity extends Activity {
         if ((uploadState == UPLOAD_WAIT_END) && (command == 0x91)) {
             uploadState = UPLOAD_IDLE;
             uploadChunkInFlight = false;
-            clearCloudDownloadUi();
+            final boolean cloudDownload = cloudBookDownloading;
+            final int dialogToken = cloudBookDialogToken;
             if (status == 0) {
                 setStatus("词书下载完成");
                 appendLog("wordbook upload complete");
+                if (cloudDownload) {
+                    completeCloudBookDownload(dialogToken);
+                }
                 handler.postDelayed(() -> requestStorageInfo(true), 700);
             } else {
                 setStatus("下载被拒绝（合并空间或数据错误）");
                 appendLog("wordbook upload rejected");
+                if (cloudDownload) {
+                    failCloudBookDownload(dialogToken,
+                            "下载被拒绝（合并空间或数据错误）");
+                }
             }
             finishBleAction(BLE_ACTION_BOOK_UPLOAD);
             return;
@@ -4338,7 +4482,40 @@ public class MainActivity extends Activity {
         titleQueue.addAll(bookIds);
         requestNextTitle();
         if (titleQueue.isEmpty() && (titleSlot < 0) && (metaSlot < 0)) {
+            commitDeviceBookUidsFromCache();
             finishBleAction(BLE_ACTION_BOOK_REFRESH);
+        }
+    }
+
+    private void commitDeviceBookUidsFromCache() {
+        final Set<String> newUids = new HashSet<>();
+        for (String uid : bookUids.values()) {
+            if (uid == null) {
+                continue;
+            }
+            String value = uid.trim();
+            if (!value.isEmpty()) {
+                newUids.add(value);
+            }
+        }
+        runOnUiThread(() -> {
+            deviceBookUids.clear();
+            deviceBookUids.addAll(newUids);
+            if (!cloudBooks.isEmpty()) {
+                rebuildCloudBookSections();
+            }
+        });
+    }
+
+    private void syncDeviceBookUidsForCloud() {
+        if ((gatt == null) || (cmdChar == null)) {
+            return;
+        }
+        if (isTransferBusy() || (activeBleKind != BLE_ACTION_NONE)) {
+            return;
+        }
+        if (beginBleAction(null, BLE_ACTION_BOOK_REFRESH, 20000L)) {
+            requestBookList(0);
         }
     }
 
@@ -4521,6 +4698,7 @@ public class MainActivity extends Activity {
         runOnUiThread(this::rebuildDeviceBookCards);
         requestNextTitle();
         if (titleQueue.isEmpty() && (titleSlot < 0) && (metaSlot < 0)) {
+            commitDeviceBookUidsFromCache();
             finishBleAction(BLE_ACTION_BOOK_REFRESH);
         }
     }
@@ -4566,12 +4744,13 @@ public class MainActivity extends Activity {
         int previousOffset = uploadOffset;
         uploadOffset += uploadChunkLength;
         uploadChunkInFlight = false;
-        if ((cloudDownloadBookId != null) && (uploadPackage != null) &&
+        if (cloudBookDownloading && (uploadPackage != null) &&
                 (uploadPackage.length > 0)) {
             int percent = 5 + (int) Math.min(95L,
                     ((long) uploadOffset * 95L) / uploadPackage.length);
-            if (percent > cloudDownloadProgress) {
-                updateCloudDownloadOverlay(percent);
+            if (percent > cloudBookDialogProgressSent) {
+                updateCloudBookDialogProgress(cloudBookDialogToken, percent,
+                        "正在下载词书...");
             }
         }
         if (((uploadOffset / 4096) != (previousOffset / 4096)) ||
@@ -4583,9 +4762,13 @@ public class MainActivity extends Activity {
     }
 
     private void abortUpload(String reason) {
-        clearCloudDownloadUi();
+        final boolean cloudDownload = cloudBookDownloading;
+        final int token = cloudBookDialogToken;
         if (uploadState == UPLOAD_IDLE) {
             finishBleAction(BLE_ACTION_BOOK_UPLOAD);
+            if (cloudDownload) {
+                failCloudBookDownload(token, "词书下载中断，请重试");
+            }
             return;
         }
         uploadState = UPLOAD_IDLE;
@@ -4594,6 +4777,9 @@ public class MainActivity extends Activity {
         uploadBeginResponse = false;
         appendLog("upload aborted: " + reason);
         finishBleAction(BLE_ACTION_BOOK_UPLOAD);
+        if (cloudDownload) {
+            failCloudBookDownload(token, "词书下载中断，请重试");
+        }
         if ((gatt != null) && (cmdChar != null)) {
             writeCommand(new byte[]{0x12});
         }
@@ -5211,12 +5397,23 @@ public class MainActivity extends Activity {
 
         final FrameLayout cover = createBookCoverView(book.title, colorIndex,
                 book.imageUrl);
-        cell.setOnClickListener(v -> downloadCloudBookToDevice(book, cover));
+        cell.setOnClickListener(v -> showCloudBookDialog(book, colorIndex));
         cell.addView(cover, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(132)));
-        if ((cloudDownloadBookId != null) &&
-                cloudDownloadBookId.equals(book.id)) {
-            bindCloudDownloadOverlay(cover, cloudDownloadProgress);
+        if (isCloudBookDownloaded(book)) {
+            TextView tag = new TextView(this);
+            tag.setText("已下载");
+            tag.setTextSize(10);
+            tag.setTypeface(Typeface.DEFAULT_BOLD);
+            tag.setTextColor(Color.WHITE);
+            tag.setPadding(dp(6), dp(2), dp(6), dp(2));
+            tag.setBackground(roundedBackground(0xFF16A34A, 8f, 0));
+            FrameLayout.LayoutParams tagLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            tagLp.gravity = Gravity.END | Gravity.BOTTOM;
+            tagLp.setMargins(0, 0, dp(4), dp(4));
+            cover.addView(tag, tagLp);
         }
 
         TextView title = new TextView(this);
@@ -5320,86 +5517,257 @@ public class MainActivity extends Activity {
         fallback.setVisibility(View.VISIBLE);
     }
 
-    private void bindCloudDownloadOverlay(FrameLayout coverBox, int percent) {
-        if (coverBox == null) {
-            return;
+    private boolean isCloudBookDownloaded(CloudBook book) {
+        if ((book == null) || (book.uid == null)) {
+            return false;
         }
-        LinearLayout overlay = cloudDownloadOverlayView;
-        if ((overlay == null) || (overlay.getParent() != coverBox)) {
-            overlay = new LinearLayout(this);
-            overlay.setOrientation(LinearLayout.VERTICAL);
-            overlay.setGravity(Gravity.CENTER);
-            overlay.setBackground(roundedBackground(0xAA000000, 10f, 0));
-            overlay.setClickable(false);
-
-            ProgressBar bar = new ProgressBar(this, null,
-                    android.R.attr.progressBarStyleHorizontal);
-            bar.setIndeterminate(false);
-            bar.setMax(100);
-            bar.setProgressTintList(
-                    android.content.res.ColorStateList.valueOf(Color.WHITE));
-            bar.setProgressBackgroundTintList(
-                    android.content.res.ColorStateList.valueOf(0x55FFFFFF));
-            LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
-            barLp.leftMargin = dp(12);
-            barLp.rightMargin = dp(12);
-            overlay.addView(bar, barLp);
-
-            TextView percentView = new TextView(this);
-            percentView.setTextSize(13);
-            percentView.setTypeface(Typeface.DEFAULT_BOLD);
-            percentView.setTextColor(Color.WHITE);
-            percentView.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams pctLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            pctLp.topMargin = dp(6);
-            overlay.addView(percentView, pctLp);
-
-            if (overlay.getParent() instanceof ViewGroup) {
-                ((ViewGroup) overlay.getParent()).removeView(overlay);
-            }
-            coverBox.addView(overlay, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT));
-            cloudDownloadOverlayView = overlay;
-            cloudDownloadProgressBar = bar;
-            cloudDownloadPercentView = percentView;
-            activeCloudCoverBox = coverBox;
-        }
-        updateCloudDownloadOverlay(percent);
+        String uid = book.uid.trim();
+        return !uid.isEmpty() && deviceBookUids.contains(uid);
     }
 
-    private void updateCloudDownloadOverlay(int percent) {
+    private void showCloudBookDialog(CloudBook book, int colorIndex) {
+        if ((book == null) || (cloudBookDialogOverlay == null)) {
+            return;
+        }
+        cloudBookDialogToken++;
+        cloudBookDownloading = false;
+        cloudBookDialogFinishing = false;
+        cloudBookDownloadUid = "";
+        cloudBookDialogBook = book;
+        cloudBookDialogColorIndex = colorIndex;
+        cloudBookDialogCoverHolder.removeAllViews();
+        FrameLayout cover = createBookCoverView(book.title, colorIndex, book.imageUrl);
+        FrameLayout.LayoutParams coverLp = new FrameLayout.LayoutParams(
+                dp(112), dp(150));
+        coverLp.gravity = Gravity.CENTER;
+        cloudBookDialogCoverHolder.addView(cover, coverLp);
+        cloudBookDialogTitle.setText(book.title);
+        String category = (book.category == null) ? "" : book.category.trim();
+        String info = (category.isEmpty() ? "" : (category + " · "))
+                + "共 " + book.wordCount + " 个单词";
+        cloudBookDialogInfo.setText(info);
+        cloudBookDialogStatus.setTextColor(COLOR_MUTED);
+        cloudBookDialogStatus.setText("点击“下载词书”保存到设备");
+        cloudBookDialogProgressBar.setProgress(0);
+        cloudBookDialogPercent.setText("0%");
+        cloudBookDialogProgressSent = 0;
+        cloudBookDialogProgressRow.setVisibility(View.GONE);
+        cloudBookDialogDownloadButton.setText("下载词书");
+        cloudBookDialogDownloadButton.setLoading(false);
+        cloudBookDialogDownloadButton.setEnabled(true);
+        cloudBookDialogBackButton.setEnabled(true);
+        cloudBookDialogOverlay.setVisibility(View.VISIBLE);
+        cloudBookDialogOverlay.bringToFront();
+        cloudBookDialogOverlay.requestFocus();
+    }
+
+    private void hideCloudBookDialogInternal() {
+        cloudBookDialogToken++;
+        cloudBookDownloading = false;
+        cloudBookDialogFinishing = false;
+        cloudBookDownloadUid = "";
+        cloudBookDialogBook = null;
+        if (cloudBookDialogOverlay != null) {
+            cloudBookDialogOverlay.setVisibility(View.GONE);
+        }
+    }
+
+    private void closeCloudBookDialog() {
+        if (cloudBookDownloading || cloudBookDialogFinishing) {
+            return;
+        }
+        hideCloudBookDialogInternal();
+    }
+
+    private void forceCloseCloudBookDialog() {
+        hideCloudBookDialogInternal();
+    }
+
+    private void setCloudBookDialogStatus(final String text, final int color) {
+        if (cloudBookDialogStatus == null) {
+            return;
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cloudBookDialogStatus.setTextColor(color);
+            cloudBookDialogStatus.setText(text);
+        } else {
+            runOnUiThread(() -> {
+                if (cloudBookDialogStatus != null) {
+                    cloudBookDialogStatus.setTextColor(color);
+                    cloudBookDialogStatus.setText(text);
+                }
+            });
+        }
+    }
+
+    private void updateCloudBookDialogProgress(final int token, final int percent,
+                                               final String status) {
+        if ((token != cloudBookDialogToken) || !cloudBookDownloading) {
+            return;
+        }
         final int clamped = Math.max(0, Math.min(100, percent));
-        cloudDownloadProgress = clamped;
+        cloudBookDialogProgressSent = clamped;
         runOnUiThread(() -> {
-            if (cloudDownloadProgressBar != null) {
-                cloudDownloadProgressBar.setProgress(clamped);
+            if ((token != cloudBookDialogToken) || !cloudBookDownloading) {
+                return;
             }
-            if (cloudDownloadPercentView != null) {
-                cloudDownloadPercentView.setText(clamped + "%");
+            cloudBookDialogProgressRow.setVisibility(View.VISIBLE);
+            cloudBookDialogProgressBar.setProgress(clamped);
+            cloudBookDialogPercent.setText(clamped + "%");
+            if ((status != null) && (cloudBookDialogStatus != null)) {
+                cloudBookDialogStatus.setTextColor(COLOR_MUTED);
+                cloudBookDialogStatus.setText(status);
             }
         });
     }
 
-    private void clearCloudDownloadUi() {
-        cloudDownloadBookId = null;
-        cloudDownloadProgress = 0;
-        final FrameLayout box = activeCloudCoverBox;
-        final LinearLayout overlay = cloudDownloadOverlayView;
-        activeCloudCoverBox = null;
-        cloudDownloadOverlayView = null;
-        cloudDownloadProgressBar = null;
-        cloudDownloadPercentView = null;
-        if ((box != null) && (overlay != null)) {
-            runOnUiThread(() -> {
-                if (overlay.getParent() == box) {
-                    box.removeView(overlay);
-                }
-            });
+    private void showStorageInsufficientDialog(long needed, long free) {
+        if (isDestroyed()) {
+            return;
         }
+        new AlertDialog.Builder(this)
+                .setTitle("存储空间不足")
+                .setMessage("下载该词书需要 " + formatBytes(needed)
+                        + "，设备当前可用 " + formatBytes(free)
+                        + "。\n请先在“设备词书”中删除其他词书后重试。")
+                .setPositiveButton("知道了", null)
+                .show();
+    }
+
+    private void failCloudBookDownload(final int token, final String message) {
+        failCloudBookDownload(token, message, false, 0L, 0L);
+    }
+
+    private void failCloudBookDownload(final int token, final String message,
+                                       final boolean storageFull,
+                                       final long needed, final long free) {
+        if ((token != cloudBookDialogToken) || !cloudBookDownloading) {
+            return;
+        }
+        cloudBookDownloading = false;
+        cloudBookDialogFinishing = false;
+        finishBleAction(BLE_ACTION_BOOK_UPLOAD);
+        runOnUiThread(() -> {
+            if (token != cloudBookDialogToken) {
+                return;
+            }
+            cloudBookDialogDownloadButton.setLoading(false);
+            cloudBookDialogDownloadButton.setText("下载词书");
+            cloudBookDialogDownloadButton.setEnabled(true);
+            cloudBookDialogBackButton.setEnabled(true);
+            cloudBookDialogProgressRow.setVisibility(View.GONE);
+            cloudBookDialogStatus.setTextColor(COLOR_DANGER);
+            cloudBookDialogStatus.setText(message);
+            if (storageFull) {
+                showStorageInsufficientDialog(needed, free);
+            }
+        });
+    }
+
+    private void completeCloudBookDownload(final int token) {
+        if ((token != cloudBookDialogToken) || !cloudBookDownloading) {
+            return;
+        }
+        final String uid = cloudBookDownloadUid;
+        cloudBookDownloading = false;
+        cloudBookDialogFinishing = true;
+        runOnUiThread(() -> {
+            if (token != cloudBookDialogToken) {
+                return;
+            }
+            cloudBookDialogProgressRow.setVisibility(View.VISIBLE);
+            cloudBookDialogProgressBar.setProgress(100);
+            cloudBookDialogPercent.setText("100%");
+            cloudBookDialogStatus.setTextColor(0xFF16A34A);
+            cloudBookDialogStatus.setText("下载完成");
+            cloudBookDialogDownloadButton.setLoading(false);
+            cloudBookDialogDownloadButton.setText("下载完成");
+            cloudBookDialogDownloadButton.setEnabled(false);
+            cloudBookDialogBackButton.setEnabled(false);
+            if ((uid != null) && !uid.isEmpty()) {
+                deviceBookUids.add(uid.trim());
+            }
+            rebuildCloudBookSections();
+            handler.postDelayed(() -> {
+                if ((token == cloudBookDialogToken) && cloudBookDialogFinishing) {
+                    hideCloudBookDialogInternal();
+                }
+            }, 900L);
+        });
+    }
+
+    private void startCloudBookDownloadFromDialog() {
+        if (cloudBookDownloading || cloudBookDialogFinishing ||
+                (cloudBookDialogBook == null)) {
+            return;
+        }
+        if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
+            setCloudBookDialogStatus("请先连接设备", COLOR_DANGER);
+            return;
+        }
+        if (isTransferBusy() || (activeBleKind != BLE_ACTION_NONE)) {
+            setCloudBookDialogStatus("正在与设备通信，请稍候", COLOR_DANGER);
+            return;
+        }
+        final String base = getCloudBaseUrl();
+        if (base == null) {
+            setCloudBookDialogStatus("云端地址无效，请到调试与日志中修改", COLOR_DANGER);
+            return;
+        }
+        final CloudBook selected = cloudBookDialogBook;
+        final int token = cloudBookDialogToken;
+        cloudBookDownloading = true;
+        cloudBookDialogFinishing = false;
+        cloudBookDialogProgressSent = 0;
+        cloudBookDownloadUid = "";
+        cloudBookDialogDownloadButton.setLoading(true);
+        cloudBookDialogBackButton.setEnabled(false);
+        cloudBookDialogProgressRow.setVisibility(View.VISIBLE);
+        cloudBookDialogProgressBar.setProgress(0);
+        cloudBookDialogPercent.setText("0%");
+        cloudBookDialogStatus.setTextColor(COLOR_MUTED);
+        cloudBookDialogStatus.setText("正在获取云端词书...");
+        final String url = resolveCloudUrl(base, selected.downloadUrl);
+        cloudBusy = true;
+        setStatus("正在下载云端词书: " + selected.title);
+        appendLog("cloud download: GET " + url);
+        cloudExecutor.execute(() -> {
+            try {
+                byte[] body = httpGetBytes(url, CLOUD_MAX_RESPONSE_BYTES);
+                String text = new String(body, StandardCharsets.UTF_8);
+                final ImportedBook book = parseJsonBook(text, selected.title);
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    cloudBusy = false;
+                    if ((token != cloudBookDialogToken) || !cloudBookDownloading) {
+                        return;
+                    }
+                    cloudBookDownloadUid = book.uid;
+                    appendLog("cloud book ready: title=" + book.title
+                            + " uid=" + book.uid + " words=" + book.words.size());
+                    if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
+                        failCloudBookDownload(token, "设备已断开，无法上传云端词书");
+                        return;
+                    }
+                    updateCloudBookDialogProgress(token, 3, "正在生成词书数据...");
+                    startBookUpload(book, null);
+                });
+            } catch (Exception e) {
+                final String message = (e.getMessage() != null)
+                        ? e.getMessage() : e.toString();
+                handler.post(() -> {
+                    if (isDestroyed()) {
+                        return;
+                    }
+                    cloudBusy = false;
+                    appendLog("cloud download failed: " + message);
+                    setStatus("云端下载失败: " + message);
+                    failCloudBookDownload(token, "云端下载失败: " + message);
+                });
+            }
+        });
     }
 
     private void loadBookCover(ImageView image, TextView fallback,
@@ -5495,6 +5863,7 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        syncDeviceBookUidsForCloud();
         cloudBusy = true;
         if (cloudPullRefresh != null) {
             cloudPullRefresh.setRefreshing(true);
@@ -5540,67 +5909,17 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void downloadCloudBookToDevice(CloudBook selected,
-                                           FrameLayout coverBox) {
-        if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
-            setStatus("请先连接设备");
-            return;
-        }
-        if (isTransferBusy()) {
-            setStatus("正在传输中，请稍候");
-            return;
-        }
-        final String base = getCloudBaseUrl();
-        if (base == null) {
-            return;
-        }
-        cloudDownloadBookId = selected.id;
-        cloudDownloadProgress = 0;
-        bindCloudDownloadOverlay(coverBox, 0);
-        final String url = resolveCloudUrl(base, selected.downloadUrl);
-        cloudBusy = true;
-        setStatus("正在下载云端词书: " + selected.title);
-        appendLog("cloud download: GET " + url);
-        cloudExecutor.execute(() -> {
-            try {
-                byte[] body = httpGetBytes(url, CLOUD_MAX_RESPONSE_BYTES);
-                String text = new String(body, StandardCharsets.UTF_8);
-                final ImportedBook book = parseJsonBook(text, selected.title);
-                handler.post(() -> {
-                    if (isDestroyed()) {
-                        return;
-                    }
-                    cloudBusy = false;
-                    appendLog("cloud book ready: title=" + book.title
-                            + " uid=" + book.uid + " words=" + book.words.size());
-                    if ((gatt == null) || (cmdChar == null) || (dataChar == null)) {
-                        setStatus("设备已断开，无法上传云端词书");
-                        clearCloudDownloadUi();
-                        return;
-                    }
-                    updateCloudDownloadOverlay(3);
-                    startBookUpload(book, null);
-                });
-            } catch (Exception e) {
-                final String message = (e.getMessage() != null)
-                        ? e.getMessage() : e.toString();
-                handler.post(() -> {
-                    if (isDestroyed()) {
-                        return;
-                    }
-                    cloudBusy = false;
-                    clearCloudDownloadUi();
-                    appendLog("cloud download failed: " + message);
-                    setStatus("云端下载失败: " + message);
-                });
-            }
-        });
-    }
-
     @Override
     public void onBackPressed() {
         if ((otaProgressOverlay != null) &&
                 (otaProgressOverlay.getVisibility() == View.VISIBLE)) {
+            return;
+        }
+        if ((cloudBookDialogOverlay != null) &&
+                (cloudBookDialogOverlay.getVisibility() == View.VISIBLE)) {
+            if (!cloudBookDownloading && !cloudBookDialogFinishing) {
+                closeCloudBookDialog();
+            }
             return;
         }
         if ((deviceBooksOverlay != null) &&
