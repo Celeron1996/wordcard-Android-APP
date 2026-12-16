@@ -33,6 +33,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -51,6 +52,7 @@ import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -98,13 +100,28 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
     private static final int REQ_PICK_FIRMWARE = 205;
-    private static final String APP_VERSION = "1.9";
+    private static final String APP_VERSION = "2.0";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
     private static final String DEFAULT_CLOUD_BASE_URL = "http://192.168.1.40:8000";
     private static final String DEVICE_PREFS_NAME = "wordcard_devices";
     private static final String DEVICE_KEY_PREFIX = "device_";
+
+    private static final int COLOR_BG = 0xFFF4F6FA;
+    private static final int COLOR_CARD = 0xFFFFFFFF;
+    private static final int COLOR_TEXT = 0xFF111827;
+    private static final int COLOR_MUTED = 0xFF6B7280;
+    private static final int COLOR_BORDER = 0xFFE5E7EB;
+    private static final int COLOR_PRIMARY = 0xFF2563EB;
+    private static final int COLOR_PRIMARY_SOFT = 0xFFEFF6FF;
+    private static final int COLOR_SURFACE = 0xFFF3F4F6;
+    private static final int COLOR_DANGER = 0xFFDC2626;
+    private static final int COLOR_DANGER_SOFT = 0xFFFEF2F2;
+    private static final int COLOR_DANGER_BORDER = 0xFFFECACA;
+    private static final int BUTTON_PRIMARY = 0;
+    private static final int BUTTON_SECONDARY = 1;
+    private static final int BUTTON_DANGER = 2;
     private static final int CLOUD_HTTP_TIMEOUT_MS = 8000;
     private static final int CLOUD_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
@@ -629,379 +646,612 @@ public class MainActivity extends Activity {
     private void buildUi() {
         LinearLayout screen = new LinearLayout(this);
         screen.setOrientation(LinearLayout.VERTICAL);
+        screen.setBackgroundColor(COLOR_BG);
         setContentView(screen);
 
-        ScrollView controlsScroll = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(16), dp(20), dp(12));
-        controlsScroll.addView(root, new ViewGroup.LayoutParams(
+        // Top header
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setBackgroundColor(COLOR_CARD);
+        header.setPadding(dp(20), dp(16), dp(20), dp(12));
+        header.setElevation(dp(1));
+        screen.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        screen.addView(controlsScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(titleRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView title = new TextView(this);
         title.setText("WordCard");
-        title.setTextSize(26);
+        title.setTextSize(24);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.addView(title);
+        title.setTextColor(COLOR_TEXT);
+        titleRow.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView version = new TextView(this);
+        version.setText("v" + APP_VERSION);
+        version.setTextSize(12);
+        version.setTextColor(COLOR_MUTED);
+        titleRow.addView(version);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText("智能单词卡");
+        subtitle.setTextSize(12);
+        subtitle.setTextColor(COLOR_MUTED);
+        LinearLayout.LayoutParams subtitleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        subtitleLp.topMargin = dp(2);
+        header.addView(subtitle, subtitleLp);
 
         statusView = new TextView(this);
         statusView.setText("Starting...");
-        statusView.setTextSize(14);
-        statusView.setPadding(0, dp(6), 0, dp(4));
-        root.addView(statusView);
-
-        addSectionTitle(root, "连接");
-        LinearLayout connRow = addRow(root);
-        addWeightedButton(connRow, "扫描并连接", v -> startScan());
-        addWeightedButton(connRow, "重新连接", v -> connect());
-        addWeightedButton(connRow, "断开", v -> {
-            cancelOtaReconnect();
-            closeGatt();
-        });
-
-        addSectionTitle(root, "设备状态");
-        deviceSummaryView = new TextView(this);
-        deviceSummaryView.setText("尚未连接");
-        deviceSummaryView.setTextSize(14);
-        deviceSummaryView.setPadding(0, dp(4), 0, dp(4));
-        root.addView(deviceSummaryView);
-
-        LinearLayout statusRow = addRow(root);
-        addWeightedButton(statusRow, "刷新进度", v -> writeCommand(new byte[]{0x02}));
-        addWeightedButton(statusRow, "重置进度", v -> writeCommand(new byte[]{0x04}));
-        addWeightedButton(statusRow, "进入屏保", v -> writeCommand(new byte[]{0x06}));
-
-        addSectionTitle(root, "本机设备记录");
-        savedDeviceSummaryView = new TextView(this);
-        savedDeviceSummaryView.setText("本机暂无设备记录");
-        savedDeviceSummaryView.setTextSize(13);
-        savedDeviceSummaryView.setTextColor(Color.rgb(70, 70, 70));
-        savedDeviceSummaryView.setPadding(0, dp(2), 0, dp(4));
-        root.addView(savedDeviceSummaryView);
-
-        savedDeviceSpinner = new Spinner(this);
-        savedDeviceAdapter = new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_item, savedDeviceLabels);
-        savedDeviceAdapter.setDropDownViewResource(
-                android.R.layout.simple_spinner_dropdown_item);
-        savedDeviceSpinner.setAdapter(savedDeviceAdapter);
-        savedDeviceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view,
-                                       int position, long id) {
-                if (!savedSpinnerUpdating) {
-                    updateSavedDeviceDetail();
-                }
-            }
-
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {
-                updateSavedDeviceDetail();
-            }
-        });
-        root.addView(savedDeviceSpinner, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        savedDeviceDetailView = new TextView(this);
-        savedDeviceDetailView.setText("连接一台 WordCard 后会自动在本机保存该设备的数据；"
-                + "不同设备按 BLE 地址区分。");
-        savedDeviceDetailView.setTextSize(12);
-        savedDeviceDetailView.setTextColor(Color.rgb(50, 50, 50));
-        savedDeviceDetailView.setPadding(0, dp(4), 0, dp(4));
-        root.addView(savedDeviceDetailView);
-
-        LinearLayout savedDeviceButtons = addRow(root);
-        addWeightedButton(savedDeviceButtons, "刷新本机记录", v -> refreshSavedDeviceList());
-        addWeightedButton(savedDeviceButtons, "删除所选记录", v -> deleteSelectedDeviceRecord());
-
-        addHint(root, "每台设备最近一次的固件版本、词书摘要、当前词、模式、熟悉数、存储容量"
-                + "保存在本机 SharedPreferences（key 按 BLE MAC 地址区分），不上传云端，"
-                + "也不会下发覆盖设备数据。");
-
-        addSectionTitle(root, "词书管理");
-        bookSummaryView = new TextView(this);
-        bookSummaryView.setText("连接后自动获取词书列表");
-        bookSummaryView.setTextSize(14);
-        bookSummaryView.setPadding(0, dp(4), 0, dp(4));
-        root.addView(bookSummaryView);
-
-        storageSummaryView = new TextView(this);
-        storageSummaryView.setText("存储空间：未知");
-        storageSummaryView.setTextSize(13);
-        storageSummaryView.setTextColor(Color.rgb(70, 70, 70));
-        storageSummaryView.setPadding(0, dp(2), 0, dp(4));
-        root.addView(storageSummaryView);
-
-        addHint(root, "所有已下载词书会自动合并参与学习；如需排除某本词书请删除它。"
-                + "支持大词书流式上传；合并上限为总词数 8192、不同字形 2048。");
-
-        LinearLayout bookActionRow1 = addRow(root);
-        addWeightedButton(bookActionRow1, "下载示例词书", v -> startDemoUpload());
-        addWeightedButton(bookActionRow1, "导入 JSON", v -> pickImportFile(true));
-
-        LinearLayout bookActionRow2 = addRow(root);
-        addWeightedButton(bookActionRow2, "导入 CSV", v -> pickImportFile(false));
-        addWeightedButton(bookActionRow2, "刷新词书列表", v -> requestBookList(0));
-
-        LinearLayout bookRow = addRow(root);
-        bookRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        bookSpinner = new Spinner(this);
-        bookAdapter = new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_item, bookLabels);
-        bookAdapter.setDropDownViewResource(
-                android.R.layout.simple_spinner_dropdown_item);
-        bookSpinner.setAdapter(bookAdapter);
-        LinearLayout.LayoutParams bookParams = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        bookRow.addView(bookSpinner, bookParams);
-
-        addWeightedButton(bookRow, "删除所选词书", v -> deleteSelectedBook());
-
-        addHint(root, "JSON: {\"title\":\"词书标题\",\"words\":[{\"word\":\"apple\","
-                + "\"phonetic\":\"/ˈæpl/\",\"meaning\":\"n. 苹果\"}]}\n"
-                + "CSV: word,phonetic,meaning（首行可为表头，支持带引号字段）");
-
-        addSectionTitle(root, "云端词书");
-        cloudSummaryView = new TextView(this);
-        cloudSummaryView.setText("尚未获取云端词书");
-        cloudSummaryView.setTextSize(13);
-        cloudSummaryView.setTextColor(Color.rgb(70, 70, 70));
-        cloudSummaryView.setPadding(0, dp(2), 0, dp(4));
-        root.addView(cloudSummaryView);
-
-        cloudUrlView = new EditText(this);
-        cloudUrlView.setHint("云端地址，例如 http://192.168.1.40:8000");
-        cloudUrlView.setSingleLine(true);
-        cloudUrlView.setInputType(InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_VARIATION_URI);
-        root.addView(cloudUrlView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout cloudButtons = addRow(root);
-        addWeightedButton(cloudButtons, "刷新云端词书", v -> refreshCloudBooks());
-        addWeightedButton(cloudButtons, "下载到设备", v -> downloadSelectedCloudBook());
-
-        cloudBookSpinner = new Spinner(this);
-        cloudBookAdapter = new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_item, cloudBookLabels);
-        cloudBookAdapter.setDropDownViewResource(
-                android.R.layout.simple_spinner_dropdown_item);
-        cloudBookSpinner.setAdapter(cloudBookAdapter);
-        root.addView(cloudBookSpinner, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        addHint(root, "云端无需登录，仅提供词书下载；学习进度和模式保存在手机本地，"
-                + "并按设备 BLE 地址区分。地址栏可随时改为局域网 IP、阿里云 IP 或后续域名。");
-
-        addSectionTitle(root, "APP 更新");
-        appUpdateSummaryView = new TextView(this);
-        appUpdateSummaryView.setText("当前版本 v" + APP_VERSION + " · 尚未检查更新");
-        appUpdateSummaryView.setTextSize(13);
-        appUpdateSummaryView.setTextColor(Color.rgb(70, 70, 70));
-        appUpdateSummaryView.setPadding(0, dp(2), 0, dp(4));
-        root.addView(appUpdateSummaryView);
-
-        LinearLayout appUpdateButtons = addRow(root);
-        addWeightedButton(appUpdateButtons, "检查 APP 更新", v -> checkAppUpdate());
-        addWeightedButton(appUpdateButtons, "下载并安装", v -> downloadAndInstallAppUpdate());
-        addHint(root, "从同一云端地址的 /api/app/latest 检查版本并下载 APK；首次安装需要允许"
-                + "“安装未知应用”。");
-
-        addSectionTitle(root, "屏保设置");
-        LinearLayout saverRow = new LinearLayout(this);
-        saverRow.setOrientation(LinearLayout.HORIZONTAL);
-        saverRow.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(saverRow);
-
-        screensaverEnabledView = new CheckBox(this);
-        screensaverEnabledView.setText("自动屏保");
-        screensaverEnabledView.setChecked(true);
-        saverRow.addView(screensaverEnabledView);
-
-        screensaverTimeoutView = new EditText(this);
-        screensaverTimeoutView.setHint("超时（秒）");
-        screensaverTimeoutView.setInputType(InputType.TYPE_CLASS_NUMBER);
-        LinearLayout.LayoutParams timeoutParams = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        saverRow.addView(screensaverTimeoutView, timeoutParams);
-
-        LinearLayout saverButtons = addRow(root);
-        addWeightedButton(saverButtons, "设置屏保", v -> writeScreensaverConfig());
-        addWeightedButton(saverButtons, "读取屏保配置", v -> writeCommand(new byte[]{0x07}));
-
-        addHint(root, "自定义屏保图片（152×152 单色，进入屏保时全刷显示）\n"
-                + "可选择相册图片，或打开涂鸦画板自由绘制/添加文字后生成。");
-        screenPreviewView = new ImageView(this);
-        screenPreviewView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        screenPreviewView.setBackgroundColor(Color.rgb(235, 235, 235));
-        LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(dp(140), dp(140));
-        previewParams.gravity = Gravity.CENTER_HORIZONTAL;
-        previewParams.topMargin = dp(6);
-        previewParams.bottomMargin = dp(4);
-        root.addView(screenPreviewView, previewParams);
-
-        screenDitherView = new CheckBox(this);
-        screenDitherView.setText("抖动处理（照片推荐）");
-        screenDitherView.setChecked(true);
-        screenDitherView.setOnCheckedChangeListener((buttonView, isChecked) -> updateScreenPreview());
-        root.addView(screenDitherView);
-
-        LinearLayout screenButtons1 = addRow(root);
-        addWeightedButton(screenButtons1, "选择图片", v -> pickScreenImage());
-        addWeightedButton(screenButtons1, "涂鸦画板", v -> openDrawActivity());
-
-        LinearLayout screenButtons2 = addRow(root);
-        addWeightedButton(screenButtons2, "上传屏保", v -> uploadScreenImage());
-        addWeightedButton(screenButtons2, "恢复默认", v -> deleteScreenImage());
-
-        addSectionTitle(root, "固件升级 (OTA)");
-        otaSummaryView = new TextView(this);
-        otaSummaryView.setText("设备固件：未连接");
-        otaSummaryView.setTextSize(13);
-        otaSummaryView.setTextColor(Color.rgb(70, 70, 70));
-        otaSummaryView.setPadding(0, dp(2), 0, dp(4));
-        root.addView(otaSummaryView);
-
-        addHint(root, "选择固件工程编译生成的 wordcard.bin（最大 160 KB）。设备端按 CRC32 "
-                + "校验后写入备用 Bank，重启时由 Bootloader 再次校验并复制到运行区；"
-                + "升级失败或断电会保留原固件。无需签名/密钥。");
-
-        LinearLayout otaButtons = addRow(root);
-        addWeightedButton(otaButtons, "选择固件并升级", v -> pickFirmwareFile());
-        addWeightedButton(otaButtons, "读取固件版本", v -> writeCommand(new byte[]{0x18}));
-
-        advancedToggle = new Button(this);
-        advancedToggle.setText("显示高级/调试控制");
-        advancedToggle.setAllCaps(false);
-        advancedToggle.setOnClickListener(v -> {
-            boolean show = advancedPanel.getVisibility() != View.VISIBLE;
-            advancedPanel.setVisibility(show ? View.VISIBLE : View.GONE);
-            advancedToggle.setText(show ? "隐藏高级/调试控制" : "显示高级/调试控制");
-        });
-        LinearLayout.LayoutParams toggleParams = new LinearLayout.LayoutParams(
+        statusView.setTextSize(12);
+        statusView.setTextColor(COLOR_PRIMARY);
+        statusView.setBackground(roundedBackground(COLOR_PRIMARY_SOFT, 10f, 0));
+        statusView.setPadding(dp(12), dp(8), dp(12), dp(8));
+        statusView.setLineSpacing(0f, 1.1f);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        toggleParams.topMargin = dp(14);
-        root.addView(advancedToggle, toggleParams);
+        statusLp.topMargin = dp(10);
+        header.addView(statusView, statusLp);
 
-        advancedPanel = new LinearLayout(this);
-        advancedPanel.setOrientation(LinearLayout.VERTICAL);
-        advancedPanel.setVisibility(View.GONE);
-        root.addView(advancedPanel, new LinearLayout.LayoutParams(
+        // Tab pages
+        FrameLayout content = new FrameLayout(this);
+        screen.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        final ScrollView[] tabScrolls = new ScrollView[4];
+        final LinearLayout[] roots = new LinearLayout[4];
+        for (int i = 0; i < 4; i++) {
+            ScrollView scroll = new ScrollView(this);
+            scroll.setFillViewport(true);
+            LinearLayout root = new LinearLayout(this);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setPadding(dp(16), dp(14), dp(16), dp(18));
+            scroll.addView(root, new ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            scroll.setVisibility(View.GONE);
+            content.addView(scroll, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            tabScrolls[i] = scroll;
+            roots[i] = root;
+        }
+
+        // ---------------- Device tab ----------------
+        LinearLayout deviceRoot = roots[0];
+        {
+            LinearLayout card = addCard(deviceRoot);
+            addCardTitle(card, "连接设备");
+            addHint(card, "扫描并连接附近的 WordCard 设备");
+            LinearLayout row = addButtonRow(card);
+            addRowButton(row, "扫描并连接", BUTTON_PRIMARY, v -> startScan());
+            addRowButton(row, "重新连接", BUTTON_SECONDARY, v -> connect());
+            addRowButton(row, "断开", BUTTON_SECONDARY, v -> {
+                cancelOtaReconnect();
+                closeGatt();
+            });
+        }
+        {
+            LinearLayout card = addCard(deviceRoot);
+            addCardTitle(card, "当前学习状态");
+            deviceSummaryView = createValueView("尚未连接");
+            card.addView(deviceSummaryView);
+            LinearLayout row = addButtonRow(card);
+            addRowButton(row, "刷新进度", BUTTON_SECONDARY,
+                    v -> writeCommand(new byte[]{0x02}));
+            addRowButton(row, "重置进度", BUTTON_DANGER,
+                    v -> writeCommand(new byte[]{0x04}));
+            addRowButton(row, "进入屏保", BUTTON_SECONDARY,
+                    v -> writeCommand(new byte[]{0x06}));
+        }
+        {
+            LinearLayout card = addCard(deviceRoot);
+            addCardTitle(card, "本机设备记录");
+            savedDeviceSummaryView = createValueView("本机暂无设备记录");
+            savedDeviceSummaryView.setTextSize(12);
+            savedDeviceSummaryView.setTextColor(COLOR_MUTED);
+            card.addView(savedDeviceSummaryView);
+
+            savedDeviceSpinner = new Spinner(this);
+            savedDeviceAdapter = new ArrayAdapter<>(this,
+                    android.R.layout.simple_spinner_item, savedDeviceLabels);
+            savedDeviceAdapter.setDropDownViewResource(
+                    android.R.layout.simple_spinner_dropdown_item);
+            savedDeviceSpinner.setAdapter(savedDeviceAdapter);
+            savedDeviceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override
+                public void onItemSelected(AdapterView<?> parent, View view,
+                                           int position, long id) {
+                    if (!savedSpinnerUpdating) {
+                        updateSavedDeviceDetail();
+                    }
+                }
+
+                @Override
+                public void onNothingSelected(AdapterView<?> parent) {
+                    updateSavedDeviceDetail();
+                }
+            });
+            LinearLayout.LayoutParams spinnerLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            spinnerLp.topMargin = dp(6);
+            card.addView(savedDeviceSpinner, spinnerLp);
+
+            savedDeviceDetailView = new TextView(this);
+            savedDeviceDetailView.setText("连接一台 WordCard 后会自动在本机保存该设备的数据；"
+                    + "不同设备按 BLE 地址区分。");
+            savedDeviceDetailView.setTextSize(12);
+            savedDeviceDetailView.setTextColor(COLOR_TEXT);
+            savedDeviceDetailView.setLineSpacing(0f, 1.2f);
+            savedDeviceDetailView.setBackground(roundedBackground(COLOR_SURFACE, 10f, 0));
+            savedDeviceDetailView.setPadding(dp(12), dp(10), dp(12), dp(10));
+            LinearLayout.LayoutParams detailLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            detailLp.topMargin = dp(8);
+            card.addView(savedDeviceDetailView, detailLp);
+
+            LinearLayout row = addButtonRow(card);
+            addRowButton(row, "刷新本机记录", BUTTON_SECONDARY,
+                    v -> refreshSavedDeviceList());
+            addRowButton(row, "删除所选记录", BUTTON_DANGER,
+                    v -> deleteSelectedDeviceRecord());
+            addHint(card, "每台设备最近一次的数据按 BLE MAC 地址保存在本机，不上传云端，"
+                    + "也不会下发覆盖设备进度。");
+        }
+
+        // ---------------- Books tab ----------------
+        LinearLayout booksRoot = roots[1];
+        {
+            LinearLayout card = addCard(booksRoot);
+            addCardTitle(card, "设备词书");
+            bookSummaryView = createValueView("连接后自动获取词书列表");
+            card.addView(bookSummaryView);
+            storageSummaryView = createValueView("存储空间：未知");
+            storageSummaryView.setTextSize(12);
+            storageSummaryView.setTextColor(COLOR_MUTED);
+            LinearLayout.LayoutParams storageLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            storageLp.topMargin = dp(2);
+            card.addView(storageSummaryView, storageLp);
+            addHint(card, "所有已下载词书会自动合并参与学习；支持大词书流式上传，"
+                    + "合并上限为 8192 词 / 2048 字形。");
+
+            LinearLayout row1 = addButtonRow(card);
+            addRowButton(row1, "下载示例词书", BUTTON_SECONDARY,
+                    v -> startDemoUpload());
+            addRowButton(row1, "导入 JSON", BUTTON_SECONDARY,
+                    v -> pickImportFile(true));
+
+            LinearLayout row2 = addButtonRow(card);
+            addRowButton(row2, "导入 CSV", BUTTON_SECONDARY,
+                    v -> pickImportFile(false));
+            addRowButton(row2, "刷新词书列表", BUTTON_SECONDARY,
+                    v -> requestBookList(0));
+
+            LinearLayout bookRow = new LinearLayout(this);
+            bookRow.setOrientation(LinearLayout.HORIZONTAL);
+            bookRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams bookRowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            bookRowLp.topMargin = dp(6);
+            card.addView(bookRow, bookRowLp);
+
+            bookSpinner = new Spinner(this);
+            bookAdapter = new ArrayAdapter<>(this,
+                    android.R.layout.simple_spinner_item, bookLabels);
+            bookAdapter.setDropDownViewResource(
+                    android.R.layout.simple_spinner_dropdown_item);
+            bookSpinner.setAdapter(bookAdapter);
+            LinearLayout.LayoutParams bookParams = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            bookRow.addView(bookSpinner, bookParams);
+
+            addRowButton(bookRow, "删除所选词书", BUTTON_DANGER,
+                    v -> deleteSelectedBook());
+            addHint(card, "JSON 示例：{\"title\":\"词书标题\",\"words\":[{\"word\":\"apple\","
+                    + "\"phonetic\":\"/ˈæpl/\",\"meaning\":\"n. 苹果\"}]}\n"
+                    + "CSV：word,phonetic,meaning（首行可为表头）");
+        }
+        {
+            LinearLayout card = addCard(booksRoot);
+            addCardTitle(card, "云端词书");
+            cloudSummaryView = createValueView("尚未获取云端词书");
+            cloudSummaryView.setTextSize(12);
+            cloudSummaryView.setTextColor(COLOR_MUTED);
+            card.addView(cloudSummaryView);
+
+            cloudUrlView = new EditText(this);
+            styleEditText(cloudUrlView, "云端地址，例如 http://192.168.1.40:8000",
+                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+            LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            urlLp.topMargin = dp(6);
+            card.addView(cloudUrlView, urlLp);
+
+            LinearLayout row = addButtonRow(card);
+            addRowButton(row, "刷新云端词书", BUTTON_SECONDARY,
+                    v -> refreshCloudBooks());
+            addRowButton(row, "下载到设备", BUTTON_PRIMARY,
+                    v -> downloadSelectedCloudBook());
+
+            cloudBookSpinner = new Spinner(this);
+            cloudBookAdapter = new ArrayAdapter<>(this,
+                    android.R.layout.simple_spinner_item, cloudBookLabels);
+            cloudBookAdapter.setDropDownViewResource(
+                    android.R.layout.simple_spinner_dropdown_item);
+            cloudBookSpinner.setAdapter(cloudBookAdapter);
+            LinearLayout.LayoutParams cloudSpinnerLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            cloudSpinnerLp.topMargin = dp(4);
+            card.addView(cloudBookSpinner, cloudSpinnerLp);
+
+            addHint(card, "云端无需登录，仅提供词书下载；地址栏可改为局域网 IP、"
+                    + "阿里云 IP 或后续域名。");
+        }
+
+        // ---------------- Screensaver tab ----------------
+        LinearLayout saverRoot = roots[2];
+        {
+            LinearLayout card = addCard(saverRoot);
+            addCardTitle(card, "自动屏保");
+            LinearLayout saverRow = new LinearLayout(this);
+            saverRow.setOrientation(LinearLayout.HORIZONTAL);
+            saverRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams saverRowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            saverRowLp.topMargin = dp(4);
+            card.addView(saverRow, saverRowLp);
+
+            screensaverEnabledView = new CheckBox(this);
+            screensaverEnabledView.setText("开启自动屏保");
+            screensaverEnabledView.setTextSize(13);
+            screensaverEnabledView.setTextColor(COLOR_TEXT);
+            screensaverEnabledView.setChecked(true);
+            saverRow.addView(screensaverEnabledView);
+
+            screensaverTimeoutView = new EditText(this);
+            styleEditText(screensaverTimeoutView, "超时（秒）",
+                    InputType.TYPE_CLASS_NUMBER);
+            LinearLayout.LayoutParams timeoutParams = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            timeoutParams.leftMargin = dp(8);
+            saverRow.addView(screensaverTimeoutView, timeoutParams);
+
+            LinearLayout saverButtons = addButtonRow(card);
+            addRowButton(saverButtons, "设置屏保", BUTTON_PRIMARY,
+                    v -> writeScreensaverConfig());
+            addRowButton(saverButtons, "读取屏保配置", BUTTON_SECONDARY,
+                    v -> writeCommand(new byte[]{0x07}));
+        }
+        {
+            LinearLayout card = addCard(saverRoot);
+            addCardTitle(card, "自定义屏保图片");
+            addHint(card, "152×152 单色，进入屏保时全刷显示；可从相册选择图片，"
+                    + "或用涂鸦画板自由绘制/添加文字。");
+            screenPreviewView = new ImageView(this);
+            screenPreviewView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            screenPreviewView.setBackground(roundedBackground(COLOR_SURFACE, 12f, COLOR_BORDER));
+            screenPreviewView.setPadding(dp(8), dp(8), dp(8), dp(8));
+            screenPreviewView.setClipToOutline(true);
+            LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(
+                    dp(172), dp(172));
+            previewParams.gravity = Gravity.CENTER_HORIZONTAL;
+            previewParams.topMargin = dp(10);
+            previewParams.bottomMargin = dp(8);
+            card.addView(screenPreviewView, previewParams);
+
+            screenDitherView = new CheckBox(this);
+            screenDitherView.setText("抖动处理（照片推荐）");
+            screenDitherView.setTextSize(13);
+            screenDitherView.setTextColor(COLOR_TEXT);
+            screenDitherView.setChecked(true);
+            screenDitherView.setOnCheckedChangeListener((buttonView, isChecked) ->
+                    updateScreenPreview());
+            card.addView(screenDitherView);
+
+            LinearLayout screenButtons1 = addButtonRow(card);
+            addRowButton(screenButtons1, "选择图片", BUTTON_SECONDARY,
+                    v -> pickScreenImage());
+            addRowButton(screenButtons1, "涂鸦画板", BUTTON_SECONDARY,
+                    v -> openDrawActivity());
+
+            LinearLayout screenButtons2 = addButtonRow(card);
+            addRowButton(screenButtons2, "上传屏保", BUTTON_PRIMARY,
+                    v -> uploadScreenImage());
+            addRowButton(screenButtons2, "恢复默认", BUTTON_SECONDARY,
+                    v -> deleteScreenImage());
+        }
+
+        // ---------------- More tab ----------------
+        LinearLayout moreRoot = roots[3];
+        {
+            LinearLayout card = addCard(moreRoot);
+            addCardTitle(card, "固件升级 (OTA)");
+            otaSummaryView = createValueView("设备固件：未连接");
+            otaSummaryView.setTextSize(13);
+            otaSummaryView.setTextColor(COLOR_TEXT);
+            card.addView(otaSummaryView);
+            addHint(card, "选择固件工程编译生成的 wordcard.bin（最大 160 KB）。"
+                    + "设备端 CRC32 校验后写入备用 Bank，由 Bootloader 复制并启动；"
+                    + "失败或断电保留原固件。");
+            LinearLayout row = addButtonRow(card);
+            addRowButton(row, "选择固件并升级", BUTTON_PRIMARY,
+                    v -> pickFirmwareFile());
+            addRowButton(row, "读取固件版本", BUTTON_SECONDARY,
+                    v -> writeCommand(new byte[]{0x18}));
+        }
+        {
+            LinearLayout card = addCard(moreRoot);
+            addCardTitle(card, "APP 更新");
+            appUpdateSummaryView = createValueView("当前版本 v" + APP_VERSION
+                    + " · 尚未检查更新");
+            appUpdateSummaryView.setTextSize(13);
+            appUpdateSummaryView.setTextColor(COLOR_MUTED);
+            card.addView(appUpdateSummaryView);
+            addHint(card, "从同一云端地址的 /api/app/latest 检查版本并下载 APK；"
+                    + "首次安装需要允许“安装未知应用”。");
+            LinearLayout row = addButtonRow(card);
+            addRowButton(row, "检查 APP 更新", BUTTON_PRIMARY,
+                    v -> checkAppUpdate());
+            addRowButton(row, "下载并安装", BUTTON_SECONDARY,
+                    v -> downloadAndInstallAppUpdate());
+        }
+        {
+            LinearLayout card = addCard(moreRoot);
+            addCardTitle(card, "调试与日志");
+            addHint(card, "仅供调试使用，普通用户无需展开。");
+            advancedToggle = createButton("显示高级/调试控制", BUTTON_SECONDARY, null);
+            advancedToggle.setOnClickListener(v -> {
+                boolean show = advancedPanel.getVisibility() != View.VISIBLE;
+                advancedPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+                advancedToggle.setText(show ? "隐藏高级/调试控制" : "显示高级/调试控制");
+            });
+            LinearLayout.LayoutParams toggleLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            toggleLp.topMargin = dp(8);
+            card.addView(advancedToggle, toggleLp);
+
+            advancedPanel = new LinearLayout(this);
+            advancedPanel.setOrientation(LinearLayout.VERTICAL);
+            advancedPanel.setVisibility(View.GONE);
+            LinearLayout.LayoutParams panelLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            panelLp.topMargin = dp(4);
+            card.addView(advancedPanel, panelLp);
+
+            LinearLayout readRow = addButtonRow(advancedPanel);
+            addRowButton(readRow, "读取 Info", BUTTON_SECONDARY,
+                    v -> readCharacteristic(infoChar));
+            addRowButton(readRow, "读取 Progress", BUTTON_SECONDARY,
+                    v -> readCharacteristic(progressChar));
+
+            indexView = new EditText(this);
+            styleEditText(indexView, "词序号（从 0 开始）",
+                    InputType.TYPE_CLASS_NUMBER);
+            LinearLayout.LayoutParams indexLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            indexLp.topMargin = dp(8);
+            advancedPanel.addView(indexView, indexLp);
+
+            LinearLayout familiarRow = addButtonRow(advancedPanel);
+            addRowButton(familiarRow, "标记熟悉", BUTTON_SECONDARY,
+                    v -> writeFamiliar(true));
+            addRowButton(familiarRow, "取消熟悉", BUTTON_SECONDARY,
+                    v -> writeFamiliar(false));
+
+            TextView logTitle = new TextView(this);
+            logTitle.setText("运行日志");
+            logTitle.setTextSize(13);
+            logTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            logTitle.setTextColor(COLOR_TEXT);
+            LinearLayout.LayoutParams logTitleLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            logTitleLp.topMargin = dp(12);
+            advancedPanel.addView(logTitle, logTitleLp);
+
+            logScrollView = new ScrollView(this);
+            logScrollView.setBackground(roundedBackground(COLOR_SURFACE, 8f, COLOR_BORDER));
+            logView = new TextView(this);
+            logView.setTextSize(10);
+            logView.setTypeface(Typeface.MONOSPACE);
+            logView.setTextColor(COLOR_TEXT);
+            logView.setTextIsSelectable(true);
+            logView.setPadding(dp(10), dp(8), dp(10), dp(8));
+            logScrollView.addView(logView, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(180));
+            logLp.topMargin = dp(6);
+            advancedPanel.addView(logScrollView, logLp);
+
+            LinearLayout logButtons = addButtonRow(advancedPanel);
+            addRowButton(logButtons, "复制日志", BUTTON_SECONDARY,
+                    v -> copyLog());
+            addRowButton(logButtons, "清空日志", BUTTON_SECONDARY,
+                    v -> logView.setText(""));
+        }
+
+        // Bottom tab bar
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setBackgroundColor(COLOR_CARD);
+        tabBar.setElevation(dp(8));
+        tabBar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        screen.addView(tabBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        LinearLayout readRow = addRow(advancedPanel);
-        addWeightedButton(readRow, "Read Info", v -> readCharacteristic(infoChar));
-        addWeightedButton(readRow, "Read Progress", v -> readCharacteristic(progressChar));
-
-        LinearLayout familiarRow = addRow(advancedPanel);
-        familiarRow.setGravity(Gravity.CENTER_VERTICAL);
-        indexView = new EditText(this);
-        indexView.setHint("词序号（从 0 开始）");
-        indexView.setInputType(InputType.TYPE_CLASS_NUMBER);
-        LinearLayout.LayoutParams indexParams = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        familiarRow.addView(indexView, indexParams);
-        addWeightedButton(familiarRow, "标记熟悉", v -> writeFamiliar(true));
-        addWeightedButton(familiarRow, "取消熟悉", v -> writeFamiliar(false));
-
-        LinearLayout logSection = new LinearLayout(this);
-        logSection.setOrientation(LinearLayout.VERTICAL);
-        logSection.setPadding(dp(20), dp(8), dp(20), dp(16));
-
-        LinearLayout logRow = new LinearLayout(this);
-        logRow.setOrientation(LinearLayout.HORIZONTAL);
-        logRow.setGravity(Gravity.CENTER_VERTICAL);
-        logSection.addView(logRow);
-        TextView logTitle = new TextView(this);
-        logTitle.setText("日志");
-        logTitle.setTextSize(14);
-        logTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        logRow.addView(logTitle, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        addWeightedButton(logRow, "Copy log", v -> copyLog());
-        addWeightedButton(logRow, "Clear log", v -> logView.setText(""));
-
-        logScrollView = new ScrollView(this);
-        logView = new TextView(this);
-        logView.setTextSize(11);
-        logView.setTypeface(Typeface.MONOSPACE);
-        logView.setTextIsSelectable(true);
-        logView.setBackgroundColor(Color.rgb(245, 245, 245));
-        logView.setPadding(dp(10), dp(8), dp(10), dp(8));
-        logScrollView.addView(logView, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        int logHeight = dp(200);
-        logSection.addView(logScrollView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, logHeight));
-
-        screen.addView(logSection, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+        final TextView[] tabButtons = new TextView[4];
+        String[] tabTitles = {"设备", "词书", "屏保", "更多"};
+        for (int i = 0; i < 4; i++) {
+            final int index = i;
+            TextView tab = new TextView(this);
+            tab.setText(tabTitles[i]);
+            tab.setTextSize(13);
+            tab.setGravity(Gravity.CENTER);
+            tab.setPadding(0, dp(10), 0, dp(10));
+            tab.setOnClickListener(v -> selectTab(tabScrolls, tabButtons, index));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = dp(3);
+            lp.rightMargin = dp(3);
+            tabBar.addView(tab, lp);
+            tabButtons[i] = tab;
+        }
+        selectTab(tabScrolls, tabButtons, 0);
     }
 
-    private void addSectionTitle(LinearLayout parent, String text) {
-        TextView view = new TextView(this);
-        view.setText(text);
-        view.setTextSize(15);
-        view.setTypeface(Typeface.DEFAULT_BOLD);
-        view.setTextColor(Color.rgb(40, 40, 40));
+    private void selectTab(ScrollView[] scrolls, TextView[] buttons, int selected) {
+        for (int i = 0; i < scrolls.length; i++) {
+            boolean active = (i == selected);
+            scrolls[i].setVisibility(active ? View.VISIBLE : View.GONE);
+            if (buttons[i] != null) {
+                buttons[i].setBackground(roundedBackground(
+                        active ? COLOR_PRIMARY_SOFT : Color.TRANSPARENT, 12f, 0));
+                buttons[i].setTextColor(active ? COLOR_PRIMARY : COLOR_MUTED);
+                buttons[i].setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            }
+        }
+    }
+
+    private GradientDrawable roundedBackground(int color, float radiusDp, int strokeColor) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(color);
+        drawable.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0) {
+            drawable.setStroke(Math.max(1, dp(1)), strokeColor);
+        }
+        return drawable;
+    }
+
+    private LinearLayout addCard(LinearLayout parent) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(roundedBackground(COLOR_CARD, 16f, COLOR_BORDER));
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setElevation(dp(1));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.topMargin = dp(16);
-        params.bottomMargin = dp(2);
-        parent.addView(view, params);
+        params.bottomMargin = dp(12);
+        parent.addView(card, params);
+        return card;
+    }
 
-        View divider = new View(this);
-        divider.setBackgroundColor(Color.rgb(220, 220, 220));
-        LinearLayout.LayoutParams dividerParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.5f)));
-        dividerParams.bottomMargin = dp(2);
-        parent.addView(divider, dividerParams);
+    private void addCardTitle(LinearLayout card, String text) {
+        TextView title = new TextView(this);
+        title.setText(text);
+        title.setTextSize(15);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(COLOR_TEXT);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.bottomMargin = dp(4);
+        card.addView(title, params);
+    }
+
+    private TextView createValueView(String text) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(14);
+        view.setTextColor(COLOR_TEXT);
+        view.setLineSpacing(0f, 1.15f);
+        view.setPadding(0, dp(4), 0, dp(4));
+        return view;
     }
 
     private void addHint(LinearLayout parent, String text) {
         TextView view = new TextView(this);
         view.setText(text);
         view.setTextSize(11);
-        view.setTextColor(Color.rgb(110, 110, 110));
+        view.setTextColor(COLOR_MUTED);
+        view.setLineSpacing(0f, 1.15f);
         view.setPadding(0, dp(2), 0, dp(2));
         parent.addView(view, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
-    private LinearLayout addRow(LinearLayout parent) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        parent.addView(row, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        return row;
+    private void styleEditText(EditText edit, String hint, int inputType) {
+        edit.setHint(hint);
+        edit.setHintTextColor(COLOR_MUTED);
+        edit.setTextColor(COLOR_TEXT);
+        edit.setTextSize(13);
+        edit.setInputType(inputType);
+        edit.setSingleLine(true);
+        edit.setBackground(roundedBackground(COLOR_BG, 10f, COLOR_BORDER));
+        edit.setPadding(dp(12), dp(10), dp(12), dp(10));
     }
 
-    private void addWeightedButton(LinearLayout parent, String text, View.OnClickListener listener) {
+    private Button createButton(String text, int style, View.OnClickListener listener) {
         Button button = new Button(this);
         button.setText(text);
         button.setAllCaps(false);
+        button.setTextSize(13);
+        button.setTypeface(Typeface.DEFAULT_BOLD);
+        button.setMinHeight(dp(44));
+        button.setMinimumHeight(dp(44));
+        button.setPadding(dp(6), dp(6), dp(6), dp(6));
+        button.setGravity(Gravity.CENTER);
+        button.setStateListAnimator(null);
+        if (style == BUTTON_PRIMARY) {
+            button.setBackground(roundedBackground(COLOR_PRIMARY, 10f, 0));
+            button.setTextColor(Color.WHITE);
+        } else if (style == BUTTON_DANGER) {
+            button.setBackground(roundedBackground(COLOR_DANGER_SOFT, 10f,
+                    COLOR_DANGER_BORDER));
+            button.setTextColor(COLOR_DANGER);
+        } else {
+            button.setBackground(roundedBackground(COLOR_SURFACE, 10f, 0));
+            button.setTextColor(COLOR_TEXT);
+        }
         button.setOnClickListener(listener);
+        return button;
+    }
+
+    private LinearLayout addButtonRow(LinearLayout parent) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(8);
+        parent.addView(row, params);
+        return row;
+    }
+
+    private void addRowButton(LinearLayout row, String text, int style,
+                              View.OnClickListener listener) {
+        Button button = createButton(text, style, listener);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        params.topMargin = dp(6);
-        params.leftMargin = dp(2);
-        params.rightMargin = dp(2);
-        parent.addView(button, params);
+        params.leftMargin = dp(3);
+        params.rightMargin = dp(3);
+        row.addView(button, params);
     }
 
     private String[] requiredPermissions() {
