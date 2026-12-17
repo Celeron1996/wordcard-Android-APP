@@ -106,13 +106,15 @@ public class MainActivity extends Activity {
     private static final UUID INFO_UUID = UUID.fromString("41430005-6f57-2e9b-4f1a-7c3b00005d9e");
     private static final UUID DATA_UUID = UUID.fromString("41430006-6f57-2e9b-4f1a-7c3b00005d9e");
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+    private static final UUID BATTERY_SERVICE_UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb");
+    private static final UUID BATTERY_LEVEL_UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb");
 
     private static final int REQ_PERMISSIONS = 100;
     private static final int REQ_PICK_JSON = 201;
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final String APP_VERSION = "2.15";
+    private static final String APP_VERSION = "2.16";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -192,6 +194,11 @@ public class MainActivity extends Activity {
     private BluetoothGattCharacteristic progressChar;
     private BluetoothGattCharacteristic infoChar;
     private BluetoothGattCharacteristic dataChar;
+    private BluetoothGattCharacteristic batteryChar;
+    private int batteryLevel = -1;
+    private int batteryReadAttempts;
+    private BatteryIconView batteryIconView;
+    private TextView batteryPercentView;
 
     private boolean scanning;
     private TextView statusView;
@@ -588,6 +595,11 @@ public class MainActivity extends Activity {
             infoChar = service.getCharacteristic(INFO_UUID);
             dataChar = service.getCharacteristic(DATA_UUID);
             appendLog("service found, chars=" + service.getCharacteristics().size());
+            BluetoothGattService batteryService = g.getService(BATTERY_SERVICE_UUID);
+            batteryChar = (batteryService != null)
+                    ? batteryService.getCharacteristic(BATTERY_LEVEL_UUID) : null;
+            appendLog("battery service=" + (batteryService != null)
+                    + " level char=" + (batteryChar != null));
             if ((cmdChar == null) || (rspChar == null) || (progressChar == null) ||
                     (infoChar == null) || (dataChar == null)) {
                 setStatus("Missing characteristic");
@@ -648,7 +660,9 @@ public class MainActivity extends Activity {
                 return;
             }
             appendLog("read " + shortUuid(ch.getUuid()) + " status=" + status + ": " + hex(value));
-            if (INFO_UUID.equals(ch.getUuid())) {
+            if (BATTERY_LEVEL_UUID.equals(ch.getUuid())) {
+                handleBatteryLevel(value, status);
+            } else if (INFO_UUID.equals(ch.getUuid())) {
                 finishBleAction(BLE_ACTION_READ_INFO);
             } else if (PROGRESS_UUID.equals(ch.getUuid())) {
                 finishBleAction(BLE_ACTION_READ_PROGRESS);
@@ -735,7 +749,15 @@ public class MainActivity extends Activity {
                     appendLog("requestMtu: " + e);
                 }
             }
-            handler.postDelayed(this::startAutoRefresh, 300);
+            if (batteryChar != null) {
+                batteryLevel = -1;
+                batteryReadAttempts = 0;
+                updateBatteryDisplay();
+                handler.postDelayed(this::readBatteryLevel, 350);
+                handler.postDelayed(this::startAutoRefresh, 650);
+            } else {
+                handler.postDelayed(this::startAutoRefresh, 300);
+            }
             return;
         }
         if (gatt == null) {
@@ -774,6 +796,58 @@ public class MainActivity extends Activity {
         autoRefreshStarted = true;
         connectRefreshStep = 1;
         writeCommand(new byte[]{0x02});
+    }
+
+    private void readBatteryLevel() {
+        if ((gatt == null) || (batteryChar == null)) {
+            return;
+        }
+        batteryReadAttempts++;
+        try {
+            boolean requested = gatt.readCharacteristic(batteryChar);
+            appendLog("read battery attempt " + batteryReadAttempts
+                    + " requested=" + requested);
+            if (!requested) {
+                scheduleBatteryRetry();
+            }
+        } catch (SecurityException e) {
+            appendLog("read battery: " + e);
+            scheduleBatteryRetry();
+        }
+    }
+
+    private void scheduleBatteryRetry() {
+        if ((gatt != null) && (batteryChar != null) &&
+                (batteryLevel < 0) && (batteryReadAttempts < 5)) {
+            handler.postDelayed(this::readBatteryLevel, 800);
+        }
+    }
+
+    private void handleBatteryLevel(byte[] value, int status) {
+        if ((status == BluetoothGatt.GATT_SUCCESS) && (value != null) &&
+                (value.length >= 1)) {
+            int level = value[0] & 0xFF;
+            if (level <= 100) {
+                batteryLevel = level;
+                updateBatteryDisplay();
+                appendLog("battery level " + level + "%");
+                return;
+            }
+        }
+        appendLog("battery read failed status=" + status);
+        scheduleBatteryRetry();
+    }
+
+    private void updateBatteryDisplay() {
+        runOnUiThread(() -> {
+            if (batteryPercentView != null) {
+                batteryPercentView.setText((batteryLevel >= 0)
+                        ? (batteryLevel + "%") : "--%");
+            }
+            if (batteryIconView != null) {
+                batteryIconView.setLevel(Math.max(0, batteryLevel));
+            }
+        });
     }
 
     @Override
@@ -1051,6 +1125,29 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
             devicePageRoot.addView(pageHeader, headerLp);
+
+            LinearLayout batteryBox = new LinearLayout(this);
+            batteryBox.setOrientation(LinearLayout.HORIZONTAL);
+            batteryBox.setGravity(Gravity.CENTER_VERTICAL);
+            batteryBox.setContentDescription("设备电量");
+            batteryIconView = new BatteryIconView(this);
+            batteryBox.addView(batteryIconView, new LinearLayout.LayoutParams(
+                    dp(28), dp(14)));
+            batteryPercentView = new TextView(this);
+            batteryPercentView.setText("--%");
+            batteryPercentView.setTextSize(12);
+            batteryPercentView.setTypeface(Typeface.DEFAULT_BOLD);
+            batteryPercentView.setTextColor(COLOR_TEXT);
+            LinearLayout.LayoutParams batteryTextLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            batteryTextLp.leftMargin = dp(4);
+            batteryBox.addView(batteryPercentView, batteryTextLp);
+            FrameLayout.LayoutParams batteryLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            batteryLp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+            pageHeader.addView(batteryBox, batteryLp);
 
             deviceTitleView = new TextView(this);
             deviceTitleView.setText("我的设备");
@@ -1883,9 +1980,11 @@ public class MainActivity extends Activity {
         addUsageGuideSection(root, "按键与基本操作",
                 "• 设备只有一种浏览模式，不再区分背单词/刷词，也不再记录熟悉度或学习进度。",
                 "• 右键（原 ✓ 按键，SW1）：右箭头 →；左键（原 × 按键，SW2）：左箭头 ←。",
+                "• 屏幕左上角显示电池电量图标，右上角显示当前词序（如 1/3000）。",
                 "• 不支持双击操作；按键指引不在设备屏幕显示，统一在本页面查看。");
         addUsageGuideSection(root, "浏览单词：右键 / 左键",
-                "• 屏幕显示“单词 + 音标”时，短按右键或左键：显示当前单词的中文释义，并在屏幕下方中间显示 → 或 ← 标记。",
+                "• 浏览单词时，屏幕左下角固定显示 ←（上一词 / 左键），右下角固定显示 →（下一词 / 右键）。",
+                "• 屏幕显示“单词 + 音标”时，短按右键或左键：显示当前单词的中文释义。",
                 "• 中文释义显示后，短按右键：进入下一个单词并显示“单词 + 音标”。",
                 "• 中文释义显示后，短按左键：进入上一个单词并显示“单词 + 音标”。",
                 "• 循环浏览：在第一个单词按右键可前进，在最后一个单词按左键可后退，首尾相接循环。");
@@ -1904,7 +2003,7 @@ public class MainActivity extends Activity {
                 "• 与上次保存位置相差超过 200 个单词时立即保存；相差不超过 200 个单词且超过 4 小时未保存时，自动保存一次以减少 Flash 写入。",
                 "• 设备中没有任何词书时，屏幕显示“暂无词书 / 请在APP下载词书”。");
         addUsageGuideSection(root, "APP 配合使用",
-                "• 连接设备后，可在 APP 设备页查看使用说明、查询并升级固件。",
+                "• 连接设备后，APP 设备页左上角显示设备电池图标与电量百分比；可查看使用说明、查询并升级固件。",
                 "• 在 APP「云端词书」页下拉刷新云端词书，点击词书卡片查看详情并下载到设备；右上角「设备词书」可管理设备内词书。");
     }
 
@@ -2853,6 +2952,10 @@ public class MainActivity extends Activity {
         progressChar = null;
         infoChar = null;
         dataChar = null;
+        batteryChar = null;
+        batteryLevel = -1;
+        batteryReadAttempts = 0;
+        updateBatteryDisplay();
         descriptorQueue.clear();
         commandQueue.clear();
         commandWriteInFlight = false;
