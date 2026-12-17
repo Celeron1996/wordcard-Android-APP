@@ -112,7 +112,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final String APP_VERSION = "2.12";
+    private static final String APP_VERSION = "2.13";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -1070,25 +1070,12 @@ public class MainActivity extends Activity {
                     Typeface.BOLD_ITALIC));
             deviceTitleView.setTextColor(COLOR_TEXT);
             deviceTitleView.setGravity(Gravity.CENTER);
-            deviceTitleView.setPadding(dp(96), 0, dp(96), 0);
+            deviceTitleView.setPadding(dp(16), 0, dp(16), 0);
             FrameLayout.LayoutParams titleLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             titleLp.gravity = Gravity.CENTER;
             pageHeader.addView(deviceTitleView, titleLp);
-
-            enterScreensaverButton = createButton("进入屏保", BUTTON_SOFT,
-                    v -> enterScreensaver());
-            enterScreensaverButton.setTextSize(12);
-            enterScreensaverButton.setMinHeight(dp(38));
-            enterScreensaverButton.setMinimumHeight(dp(38));
-            enterScreensaverButton.setPadding(dp(14), dp(6), dp(14), dp(6));
-            enterScreensaverButton.setCornerRadius(18f);
-            FrameLayout.LayoutParams saverBtnLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            saverBtnLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
-            pageHeader.addView(enterScreensaverButton, saverBtnLp);
 
             ImageView hero = new ImageView(this);
             hero.setImageResource(R.drawable.ic_device_demo);
@@ -1187,6 +1174,19 @@ public class MainActivity extends Activity {
         LinearLayout saverPageRoot = createConnectedPage(connectedPager);
         {
             addPageTitle(saverPageRoot, "屏保");
+
+            enterScreensaverButton = createButton("进入屏保", BUTTON_SOFT,
+                    v -> enterScreensaver());
+            enterScreensaverButton.setTextSize(15);
+            enterScreensaverButton.setMinHeight(dp(46));
+            enterScreensaverButton.setMinimumHeight(dp(46));
+            enterScreensaverButton.setPadding(dp(14), dp(8), dp(14), dp(8));
+            enterScreensaverButton.setCornerRadius(14f);
+            LinearLayout.LayoutParams enterLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            enterLp.bottomMargin = dp(12);
+            saverPageRoot.addView(enterScreensaverButton, enterLp);
 
             LinearLayout card = addCard(saverPageRoot);
             addCardTitle(card, "自动屏保");
