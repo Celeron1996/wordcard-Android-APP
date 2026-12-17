@@ -112,7 +112,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final String APP_VERSION = "2.13";
+    private static final String APP_VERSION = "2.14";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -237,6 +237,7 @@ public class MainActivity extends Activity {
     private LinearLayout appUpdateOverlay;
     private LinearLayout debugOverlay;
     private LinearLayout deviceBooksOverlay;
+    private LinearLayout usageGuideOverlay;
     private LinearLayout deviceBookGridContainer;
     private TextView deviceBooksEditHint;
     private LinearLayout deviceBooksEditRow;
@@ -1070,12 +1071,25 @@ public class MainActivity extends Activity {
                     Typeface.BOLD_ITALIC));
             deviceTitleView.setTextColor(COLOR_TEXT);
             deviceTitleView.setGravity(Gravity.CENTER);
-            deviceTitleView.setPadding(dp(16), 0, dp(16), 0);
+            deviceTitleView.setPadding(dp(86), 0, dp(86), 0);
             FrameLayout.LayoutParams titleLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             titleLp.gravity = Gravity.CENTER;
             pageHeader.addView(deviceTitleView, titleLp);
+
+            LoadingButton guideButton = createButton("使用说明", BUTTON_SOFT,
+                    v -> showUsageGuideOverlay());
+            guideButton.setTextSize(12);
+            guideButton.setMinHeight(dp(36));
+            guideButton.setMinimumHeight(dp(36));
+            guideButton.setPadding(dp(10), dp(5), dp(10), dp(5));
+            guideButton.setCornerRadius(18f);
+            FrameLayout.LayoutParams guideLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            guideLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+            pageHeader.addView(guideButton, guideLp);
 
             ImageView hero = new ImageView(this);
             hero.setImageResource(R.drawable.ic_device_demo);
@@ -1294,6 +1308,7 @@ public class MainActivity extends Activity {
         buildAppUpdateOverlay(rootScreen);
         buildDebugOverlay(rootScreen);
         buildDeviceBooksOverlay(rootScreen);
+        buildUsageGuideOverlay(rootScreen);
         buildCloudBookDialogOverlay(rootScreen);
         buildOtaProgressOverlay(rootScreen);
     }
@@ -1881,6 +1896,91 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void buildUsageGuideOverlay(FrameLayout rootScreen) {
+        usageGuideOverlay = new LinearLayout(this);
+        usageGuideOverlay.setOrientation(LinearLayout.VERTICAL);
+        usageGuideOverlay.setBackgroundColor(COLOR_BG);
+        usageGuideOverlay.setVisibility(View.GONE);
+        rootScreen.addView(usageGuideOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        addOverlayHeader(usageGuideOverlay, "使用说明");
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        usageGuideOverlay.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(14), dp(16), dp(18));
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        addUsageGuideSection(root, "按键与基本操作",
+                "• 设备共有两个按键：✓ 键（SW1）和 × 键（SW2）。",
+                "• 不支持双击操作；按键指引已从设备屏幕移除，统一在本页面查看。");
+        addUsageGuideSection(root, "背单词模式（默认）",
+                "• 短按 ✓：揭晓当前单词释义并标记为“认识”。",
+                "• 短按 ×：揭晓当前单词释义并标记为“不认识”。",
+                "• 释义已揭晓后，再次短按 ✓ 或 ×：进入下一个未熟悉单词。",
+                "• 长按 ✓ 约 0.7 秒：将当前单词标记为“熟悉”，并自动跳到下一个未熟悉单词。",
+                "• 长按 × 约 3 秒：切换到“刷词”模式。");
+        addUsageGuideSection(root, "刷词模式",
+                "• 短按 ✓：下一个单词（向后浏览）。",
+                "• 短按 ×：上一个单词（向前浏览）。",
+                "• 长按 ✓ 约 0.7 秒：标记当前单词为“熟悉”并进入下一个单词。",
+                "• 长按 × 约 3 秒：切换回“背单词”模式。");
+        addUsageGuideSection(root, "完成页与学习进度",
+                "• 所有单词都标记为熟悉后，设备显示完成页：全部词书 / 全部熟悉。",
+                "• 设备中没有任何词书时，同样显示完成页，不会进入背单词或刷词。",
+                "• 完成页长按 ✓：重置学习进度，清除全部熟悉标记并从第 1 个单词重新开始；无词书时保持完成页。",
+                "• 完成页长按 × 约 3 秒：切换背单词 / 刷词模式。");
+        addUsageGuideSection(root, "屏保",
+                "• 无操作时间达到设定超时后自动进入屏保；默认 120 秒。",
+                "• 同时长按 ✓ + × 约 3 秒（两键按下时间差小于 0.3 秒）：立即进入屏保，每次按住只触发一次。",
+                "• 屏保状态下按任意键（✓ 或 ×）退出屏保；唤醒按键仅用于退出，不会揭晓或切换单词。",
+                "• 屏保开关、超时秒数、自定义屏保图片、涂鸦画板和恢复默认，请在 APP「屏保」页面设置。");
+        addUsageGuideSection(root, "APP 配合使用",
+                "• 连接设备后，可在 APP 设备页查看学习进度、刷新/重置进度、查询并升级固件。",
+                "• 在 APP「云端词书」页下拉刷新云端词书，点击词书卡片查看详情并下载到设备；右上角「设备词书」可管理设备内词书。");
+    }
+
+    private void addUsageGuideSection(LinearLayout parent, String title,
+                                      String... lines) {
+        LinearLayout card = addCard(parent);
+        addCardTitle(card, title);
+        for (String line : lines) {
+            TextView view = new TextView(this);
+            view.setText(line);
+            view.setTextSize(13);
+            view.setTextColor(COLOR_TEXT);
+            view.setLineSpacing(0f, 1.2f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(4);
+            card.addView(view, lp);
+        }
+    }
+
+    private void showUsageGuideOverlay() {
+        if (usageGuideOverlay == null) {
+            return;
+        }
+        if (appUpdateOverlay != null) {
+            appUpdateOverlay.setVisibility(View.GONE);
+        }
+        if (debugOverlay != null) {
+            debugOverlay.setVisibility(View.GONE);
+        }
+        if (deviceBooksOverlay != null) {
+            deviceBooksOverlay.setVisibility(View.GONE);
+        }
+        usageGuideOverlay.setVisibility(View.VISIBLE);
+    }
+
     private void buildDeviceBooksOverlay(FrameLayout rootScreen) {
         deviceBooksOverlay = new LinearLayout(this);
         deviceBooksOverlay.setOrientation(LinearLayout.VERTICAL);
@@ -2291,6 +2391,9 @@ public class MainActivity extends Activity {
         }
         if (deviceBooksOverlay != null) {
             deviceBooksOverlay.setVisibility(View.GONE);
+        }
+        if (usageGuideOverlay != null) {
+            usageGuideOverlay.setVisibility(View.GONE);
         }
     }
 
@@ -6250,6 +6353,11 @@ public class MainActivity extends Activity {
             if (!cloudBookDownloading && !cloudBookDialogFinishing) {
                 closeCloudBookDialog();
             }
+            return;
+        }
+        if ((usageGuideOverlay != null) &&
+                (usageGuideOverlay.getVisibility() == View.VISIBLE)) {
+            hideOverlays();
             return;
         }
         if ((deviceBooksOverlay != null) &&

@@ -10,8 +10,8 @@ android {
         applicationId = "com.wordcard.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 33
-        versionName = "2.13"
+        versionCode = 34
+        versionName = "2.14"
     }
 
     buildTypes {
