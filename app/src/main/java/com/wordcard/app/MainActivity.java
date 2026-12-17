@@ -112,7 +112,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final String APP_VERSION = "2.14";
+    private static final String APP_VERSION = "2.15";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -136,8 +136,6 @@ public class MainActivity extends Activity {
     private static final int BUTTON_DANGER = LoadingButton.STYLE_DANGER;
     private static final int BUTTON_SOFT = LoadingButton.STYLE_SOFT;
     private static final int BLE_ACTION_NONE = 0;
-    private static final int BLE_ACTION_REFRESH_PROGRESS = 1;
-    private static final int BLE_ACTION_RESET_PROGRESS = 2;
     private static final int BLE_ACTION_FW_VERSION = 3;
     private static final int BLE_ACTION_ENTER_SCREENSAVER = 4;
     private static final int BLE_ACTION_SET_SCREENSAVER = 5;
@@ -146,7 +144,6 @@ public class MainActivity extends Activity {
     private static final int BLE_ACTION_DELETE_SCREENSAVER = 8;
     private static final int BLE_ACTION_READ_INFO = 9;
     private static final int BLE_ACTION_READ_PROGRESS = 10;
-    private static final int BLE_ACTION_FAMILIAR = 11;
     private static final int BLE_ACTION_BOOK_REFRESH = 12;
     private static final int BLE_ACTION_BOOK_UPLOAD = 13;
     private static final int BLE_ACTION_BOOK_DELETE = 14;
@@ -198,7 +195,6 @@ public class MainActivity extends Activity {
 
     private boolean scanning;
     private TextView statusView;
-    private TextView deviceSummaryView;
     private LinearLayout scanPage;
     private LinearLayout foundPage;
     private LinearLayout connectedContainer;
@@ -211,8 +207,6 @@ public class MainActivity extends Activity {
     private TextView foundStatusText;
     private LoadingButton foundConnectButton;
     private LoadingButton enterScreensaverButton;
-    private LoadingButton refreshProgressButton;
-    private LoadingButton resetProgressButton;
     private LoadingButton otaUpgradeButton;
     private LoadingButton readFwButton;
     private PullRefreshLayout cloudPullRefresh;
@@ -225,8 +219,6 @@ public class MainActivity extends Activity {
     private LoadingButton deleteScreenImageButton;
     private LoadingButton readInfoButton;
     private LoadingButton readProgressButton;
-    private LoadingButton familiarOnButton;
-    private LoadingButton familiarOffButton;
     private SwipePager connectedPager;
     private TextView[] pageDots;
     private TextView deviceTitleView;
@@ -303,7 +295,6 @@ public class MainActivity extends Activity {
     private TextView otaSummaryView;
     private TextView logView;
     private ScrollView logScrollView;
-    private EditText indexView;
     private final List<Integer> bookIds = new ArrayList<>();
     private final Map<Integer, Integer> bookCounts = new HashMap<>();
     private final Map<Integer, String> bookTitles = new HashMap<>();
@@ -328,8 +319,6 @@ public class MainActivity extends Activity {
     private EditText screensaverTimeoutView;
     private final SimpleDateFormat logTimeFormat =
             new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
-    private final SimpleDateFormat deviceTimeFormat =
-            new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
 
     private static final int UPLOAD_IDLE = 0;
     private static final int UPLOAD_WAIT_BEGIN = 1;
@@ -738,7 +727,6 @@ public class MainActivity extends Activity {
                 hideOtaProgressDialog();
                 setStatus("固件升级完成，设备已重新连接");
             }
-            updateDeviceSummary("已连接，正在读取设备状态...");
             if (gatt != null) {
                 try {
                     boolean requested = gatt.requestMtu(247);
@@ -1111,17 +1099,6 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             addressLp.bottomMargin = dp(6);
             devicePageRoot.addView(connectedAddressView, addressLp);
-
-            LinearLayout progressCard = addCard(devicePageRoot);
-            addCardTitle(progressCard, "学习进度");
-            deviceSummaryView = createValueView("尚未连接");
-            deviceSummaryView.setTextSize(14);
-            progressCard.addView(deviceSummaryView);
-            LinearLayout progressRow = addButtonRow(progressCard);
-            refreshProgressButton = addRowButton(progressRow, "刷新进度",
-                    BUTTON_SECONDARY, v -> refreshProgress());
-            resetProgressButton = addRowButton(progressRow, "重置进度",
-                    BUTTON_DANGER, v -> resetProgress());
 
             LinearLayout otaCard = addCard(devicePageRoot);
             addCardTitle(otaCard, "固件升级 (OTA)");
@@ -1609,24 +1586,9 @@ public class MainActivity extends Activity {
         readInfoButton = addRowButton(readRow, "读取 Info", BUTTON_SECONDARY,
                 v -> readCharacteristic(infoChar, readInfoButton,
                         BLE_ACTION_READ_INFO));
-        readProgressButton = addRowButton(readRow, "读取 Progress", BUTTON_SECONDARY,
+        readProgressButton = addRowButton(readRow, "读取状态", BUTTON_SECONDARY,
                 v -> readCharacteristic(progressChar, readProgressButton,
                         BLE_ACTION_READ_PROGRESS));
-
-        indexView = new EditText(this);
-        styleEditText(indexView, "词序号（从 0 开始）",
-                InputType.TYPE_CLASS_NUMBER);
-        LinearLayout.LayoutParams indexLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        indexLp.topMargin = dp(8);
-        controlCard.addView(indexView, indexLp);
-
-        LinearLayout familiarRow = addButtonRow(controlCard);
-        familiarOnButton = addRowButton(familiarRow, "标记熟悉", BUTTON_SECONDARY,
-                v -> writeFamiliar(true, familiarOnButton));
-        familiarOffButton = addRowButton(familiarRow, "取消熟悉", BUTTON_SECONDARY,
-                v -> writeFamiliar(false, familiarOffButton));
 
         LinearLayout logCard = addCard(root);
         addCardTitle(logCard, "运行日志");
@@ -1919,31 +1881,30 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         addUsageGuideSection(root, "按键与基本操作",
-                "• 设备共有两个按键：✓ 键（SW1）和 × 键（SW2）。",
-                "• 不支持双击操作；按键指引已从设备屏幕移除，统一在本页面查看。");
-        addUsageGuideSection(root, "背单词模式（默认）",
-                "• 短按 ✓：揭晓当前单词释义并标记为“认识”。",
-                "• 短按 ×：揭晓当前单词释义并标记为“不认识”。",
-                "• 释义已揭晓后，再次短按 ✓ 或 ×：进入下一个未熟悉单词。",
-                "• 长按 ✓ 约 0.7 秒：将当前单词标记为“熟悉”，并自动跳到下一个未熟悉单词。",
-                "• 长按 × 约 3 秒：切换到“刷词”模式。");
-        addUsageGuideSection(root, "刷词模式",
-                "• 短按 ✓：下一个单词（向后浏览）。",
-                "• 短按 ×：上一个单词（向前浏览）。",
-                "• 长按 ✓ 约 0.7 秒：标记当前单词为“熟悉”并进入下一个单词。",
-                "• 长按 × 约 3 秒：切换回“背单词”模式。");
-        addUsageGuideSection(root, "完成页与学习进度",
-                "• 所有单词都标记为熟悉后，设备显示完成页：全部词书 / 全部熟悉。",
-                "• 设备中没有任何词书时，同样显示完成页，不会进入背单词或刷词。",
-                "• 完成页长按 ✓：重置学习进度，清除全部熟悉标记并从第 1 个单词重新开始；无词书时保持完成页。",
-                "• 完成页长按 × 约 3 秒：切换背单词 / 刷词模式。");
+                "• 设备只有一种浏览模式，不再区分背单词/刷词，也不再记录熟悉度或学习进度。",
+                "• 右键（原 ✓ 按键，SW1）：右箭头 →；左键（原 × 按键，SW2）：左箭头 ←。",
+                "• 不支持双击操作；按键指引不在设备屏幕显示，统一在本页面查看。");
+        addUsageGuideSection(root, "浏览单词：右键 / 左键",
+                "• 屏幕显示“单词 + 音标”时，短按右键或左键：显示当前单词的中文释义，并在屏幕下方中间显示 → 或 ← 标记。",
+                "• 中文释义显示后，短按右键：进入下一个单词并显示“单词 + 音标”。",
+                "• 中文释义显示后，短按左键：进入上一个单词并显示“单词 + 音标”。",
+                "• 循环浏览：在第一个单词按右键可前进，在最后一个单词按左键可后退，首尾相接循环。");
+        addUsageGuideSection(root, "快速前进 / 快速后退",
+                "• 单独长按右键约 3 秒：进入快进模式，屏幕中间显示当前浏览位置，例如 400/3000。",
+                "• 保持按住右键：位置持续递增，超过最后一个后从 1 继续递增；保持按住左键：位置持续递减，低于第 1 个后从最后一个继续递减。",
+                "• 松开按键后，设备立即跳转到屏幕显示的对应位置并显示该单词 + 音标。",
+                "• 快进/快退时屏幕中间快速变化的数字只用于定位，真正的浏览进度以松开后实际显示的单词为准。");
         addUsageGuideSection(root, "屏保",
                 "• 无操作时间达到设定超时后自动进入屏保；默认 120 秒。",
-                "• 同时长按 ✓ + × 约 3 秒（两键按下时间差小于 0.3 秒）：立即进入屏保，每次按住只触发一次。",
-                "• 屏保状态下按任意键（✓ 或 ×）退出屏保；唤醒按键仅用于退出，不会揭晓或切换单词。",
+                "• 同时长按左键 + 右键约 3 秒（两键按下时间差小于 0.3 秒）：立即进入屏保，每次按住只触发一次。",
+                "• 屏保状态下按任意键（左键或右键）退出屏保；唤醒按键仅用于退出，不会翻词或显示释义。",
                 "• 屏保开关、超时秒数、自定义屏保图片、涂鸦画板和恢复默认，请在 APP「屏保」页面设置。");
+        addUsageGuideSection(root, "浏览进度保存",
+                "• 浏览位置只在设备本地掉电保存，用于重新上电后继续查看，不与 APP 同步，也不在 APP 中显示。",
+                "• 与上次保存位置相差超过 200 个单词时立即保存；相差不超过 200 个单词且超过 4 小时未保存时，自动保存一次以减少 Flash 写入。",
+                "• 设备中没有任何词书时，屏幕显示“暂无词书 / 请在APP下载词书”。");
         addUsageGuideSection(root, "APP 配合使用",
-                "• 连接设备后，可在 APP 设备页查看学习进度、刷新/重置进度、查询并升级固件。",
+                "• 连接设备后，可在 APP 设备页查看使用说明、查询并升级固件。",
                 "• 在 APP「云端词书」页下拉刷新云端词书，点击词书卡片查看详情并下载到设备；右上角「设备词书」可管理设备内词书。");
     }
 
@@ -2943,9 +2904,6 @@ public class MainActivity extends Activity {
             if (storageSummaryView != null) {
                 storageSummaryView.setText("存储空间：未知");
             }
-            if (deviceSummaryView != null) {
-                deviceSummaryView.setText("尚未连接");
-            }
             if (otaSummaryView != null) {
                 otaSummaryView.setText("设备固件：未连接");
             }
@@ -2995,26 +2953,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void writeFamiliar(boolean value, LoadingButton button) {
-        int index;
-        try {
-            index = Integer.parseInt(indexView.getText().toString().trim());
-        } catch (Exception e) {
-            setStatus("请输入词序号");
-            return;
-        }
-        if (index < 0) {
-            setStatus("词序号不能为负");
-            return;
-        }
-        if (!beginBleAction(button, BLE_ACTION_FAMILIAR, 6000L)) {
-            return;
-        }
-        byte lo = (byte) (index & 0xFF);
-        byte hi = (byte) ((index >> 8) & 0xFF);
-        writeCommand(new byte[]{0x03, lo, hi, (byte) (value ? 1 : 0)});
-    }
-
     private void writeScreensaverConfig(LoadingButton button) {
         int timeout;
         try {
@@ -3042,22 +2980,6 @@ public class MainActivity extends Activity {
             return;
         }
         writeCommand(new byte[]{0x06});
-    }
-
-    private void refreshProgress() {
-        if (!beginBleAction(refreshProgressButton,
-                BLE_ACTION_REFRESH_PROGRESS, 6000L)) {
-            return;
-        }
-        writeCommand(new byte[]{0x02});
-    }
-
-    private void resetProgress() {
-        if (!beginBleAction(resetProgressButton,
-                BLE_ACTION_RESET_PROGRESS, 6000L)) {
-            return;
-        }
-        writeCommand(new byte[]{0x04});
     }
 
     private void readFirmwareVersion() {
@@ -3265,14 +3187,6 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void updateDeviceSummary(String text) {
-        runOnUiThread(() -> {
-            if (deviceSummaryView != null) {
-                deviceSummaryView.setText(text);
-            }
-        });
-    }
-
     private void setDeviceScreensaverActive(boolean active) {
         deviceScreensaverActive = active;
         runOnUiThread(this::updateEnterScreensaverButtonState);
@@ -3283,10 +3197,6 @@ public class MainActivity extends Activity {
             return;
         }
         enterScreensaverButton.setEnabled(!deviceScreensaverActive);
-    }
-
-    private static String modeName(int mode) {
-        return (mode == 0) ? "背单词" : "刷词";
     }
 
     private String currentDeviceAddress() {
@@ -3357,26 +3267,6 @@ public class MainActivity extends Activity {
         saveDeviceRecord(address, loadDeviceRecord(address));
     }
 
-    private void persistDeviceProgress(int count, int index, int mode,
-                                       int familiar, int status) {
-        String address = currentDeviceAddress();
-        if (address == null) {
-            return;
-        }
-        JSONObject record = loadDeviceRecord(address);
-        try {
-            record.put("word_count", count);
-            record.put("index", Math.max(0, index));
-            record.put("mode", mode);
-            record.put("familiar", familiar);
-            if (status >= 0) {
-                record.put("status", status);
-            }
-        } catch (Exception ignored) {
-        }
-        saveDeviceRecord(address, record);
-    }
-
     private void persistDeviceFirmware(String version, int maxOtaSize) {
         String address = currentDeviceAddress();
         if (address == null) {
@@ -3420,59 +3310,22 @@ public class MainActivity extends Activity {
         saveDeviceRecord(address, record);
     }
 
-    private void updateProgressSummary(int count, int index, int mode, int familiar, int status) {
-        persistDeviceProgress(count, index, mode, familiar, status);
-        setDeviceScreensaverActive((status & 0x01) != 0);
-        int shown = (count <= 0) ? 0 : Math.min(index + 1, count);
-        StringBuilder builder = new StringBuilder();
-        builder.append("词书 ").append(count).append(" 词 · 当前 ")
-                .append(shown).append("/").append(count)
-                .append(" · 熟悉 ").append(familiar)
-                .append(" · ").append(modeName(mode));
-        if ((status & 0x01) != 0) {
-            builder.append(" · 屏保中");
-        }
-        if ((status & 0x02) == 0) {
-            builder.append(" · 屏保已关闭");
-        }
-        updateDeviceSummary(builder.toString());
-    }
-
-    private void updateDeviceSummaryFromInfo(int count, int index1, int mode,
-                                             int familiar, int flashKb) {
-        persistDeviceProgress(count, Math.max(0, index1 - 1), mode, familiar, -1);
-        updateDeviceSummary("词书 " + count + " 词 · 当前 " + index1 + "/" + count
-                + " · 熟悉 " + familiar + " · " + modeName(mode)
-                + " · Flash " + flashKb + " KB");
-    }
-
     private static int readU16(byte[] value, int offset) {
         return (value[offset] & 0xFF) | ((value[offset + 1] & 0xFF) << 8);
     }
 
     private void handleProgress(byte[] value) {
-        if ((value == null) || (value.length < 10)) {
+        if ((value == null) || (value.length < 2)) {
             return;
         }
-        if ((value[0] & 0xFF) == 2) {
-            int count = readU16(value, 1);
-            int index = readU16(value, 3);
-            int mode = value[5] & 0xFF;
-            int familiar = readU16(value, 6);
+        int version = value[0] & 0xFF;
+        if (version == 3) {
+            int flags = value[1] & 0xFF;
+            setDeviceScreensaverActive((flags & 0x01) != 0);
+        } else if ((version == 2) && (value.length >= 10)) {
+            /* Backward compatible status-only handling for firmware 1.6.x. */
             int status = value[8] & 0xFF;
-            updateProgressSummary(count, index, mode, familiar, status);
-            return;
-        }
-        if (value.length >= 20) {
-            int count = value[0] & 0xFF;
-            int index = value[1] & 0xFF;
-            int mode = value[2] & 0xFF;
-            int familiar = 0;
-            for (int i = 3; i < 19; i++) {
-                familiar += Integer.bitCount(value[i] & 0xFF);
-            }
-            int status = value[19] & 0xFF;
-            updateProgressSummary(count, index, mode, familiar, status);
+            setDeviceScreensaverActive((status & 0x01) != 0);
         }
     }
 
@@ -4517,23 +4370,13 @@ public class MainActivity extends Activity {
         int command = value[0] & 0xFF;
         int status = value[1] & 0xFF;
 
-        if ((command == 0x81) && (status == 0) && (value.length >= 12) &&
-                ((value[2] & 0xFF) == 2)) {
+        if ((command == 0x81) && (status == 0) && (value.length >= 7) &&
+                ((value[2] & 0xFF) == 3)) {
             int count = readU16(value, 3);
-            int index1 = readU16(value, 5);
-            int mode = value[7] & 0xFF;
-            int familiar = readU16(value, 8);
-            int flashKb = readU16(value, 10);
-            updateDeviceSummaryFromInfo(count, index1, mode, familiar, flashKb);
-            return;
-        }
-        if ((command == 0x81) && (status == 0) && (value.length >= 9)) {
-            int count = value[3] & 0xFF;
-            int index1 = value[4] & 0xFF;
-            int mode = value[5] & 0xFF;
-            int familiar = value[6] & 0xFF;
-            int flashKb = ((value[7] & 0xFF) << 8) | (value[8] & 0xFF);
-            updateDeviceSummaryFromInfo(count, index1, mode, familiar, flashKb);
+            int flashKb = readU16(value, 5);
+            appendLog("device info: words=" + count + " flash=" + flashKb + " KB");
+            setStatus("词书 " + count + " 词 · Flash " + flashKb + " KB");
+            finishBleAction(BLE_ACTION_READ_INFO);
             return;
         }
 
@@ -4546,21 +4389,6 @@ public class MainActivity extends Activity {
                     }
                 });
             }
-            finishBleAction(BLE_ACTION_REFRESH_PROGRESS);
-            return;
-        }
-
-        if (command == 0x83) {
-            appendLog("familiar ack status=" + status);
-            setStatus(status == 0 ? "已更新熟悉标记" : "更新熟悉标记失败");
-            finishBleAction(BLE_ACTION_FAMILIAR);
-            return;
-        }
-
-        if (command == 0x84) {
-            appendLog("progress reset status=" + status);
-            setStatus(status == 0 ? "进度已重置" : "重置进度失败");
-            finishBleAction(BLE_ACTION_RESET_PROGRESS);
             return;
         }
 
