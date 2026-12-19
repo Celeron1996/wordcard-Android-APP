@@ -114,7 +114,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final String APP_VERSION = "2.16";
+    private static final String APP_VERSION = "2.17";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -1979,11 +1979,10 @@ public class MainActivity extends Activity {
 
         addUsageGuideSection(root, "按键与基本操作",
                 "• 设备只有一种浏览模式，不再区分背单词/刷词，也不再记录熟悉度或学习进度。",
-                "• 右键（原 ✓ 按键，SW1）：右箭头 →；左键（原 × 按键，SW2）：左箭头 ←。",
+                "• 右键（原 ✓ 按键，SW1）；左键（原 × 按键，SW2）。",
                 "• 屏幕左上角显示电池电量图标，右上角显示当前词序（如 1/3000）。",
                 "• 不支持双击操作；按键指引不在设备屏幕显示，统一在本页面查看。");
         addUsageGuideSection(root, "浏览单词：右键 / 左键",
-                "• 浏览单词时，屏幕左下角固定显示 ←（上一词 / 左键），右下角固定显示 →（下一词 / 右键）。",
                 "• 屏幕显示“单词 + 音标”时，短按右键或左键：显示当前单词的中文释义。",
                 "• 中文释义显示后，短按右键：进入下一个单词并显示“单词 + 音标”。",
                 "• 中文释义显示后，短按左键：进入上一个单词并显示“单词 + 音标”。",
