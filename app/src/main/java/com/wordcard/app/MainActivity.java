@@ -114,7 +114,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final String APP_VERSION = "2.18";
+    private static final String APP_VERSION = "2.19";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
@@ -258,6 +258,7 @@ public class MainActivity extends Activity {
     private TextView cloudSummaryView;
     private LinearLayout cloudCategoryContainer;
     private final List<CloudBook> cloudBooks = new ArrayList<>();
+    private final List<String> cloudCategories = new ArrayList<>();
     private final Set<String> expandedCloudCategories = new HashSet<>();
     private boolean cloudBusy;
     private final Set<String> deviceBookUids = new HashSet<>();
@@ -5600,13 +5601,53 @@ public class MainActivity extends Activity {
         return books;
     }
 
-    private void applyCloudBooks(List<CloudBook> books) {
+    private static List<String> parseCloudCategoryList(String jsonText) throws Exception {
+        JSONObject root = new JSONObject(jsonText);
+        JSONArray array = root.optJSONArray("categories");
+        List<String> result = new ArrayList<>();
+        if (array == null) {
+            return result;
+        }
+        for (int i = 0; i < array.length(); i++) {
+            Object item = array.opt(i);
+            String name = null;
+            if (item instanceof JSONObject) {
+                name = ((JSONObject) item).optString("name", "");
+            } else if (item instanceof String) {
+                name = (String) item;
+            }
+            if (name == null) {
+                continue;
+            }
+            name = name.trim();
+            if (!name.isEmpty() && !result.contains(name)) {
+                result.add(name);
+            }
+        }
+        return result;
+    }
+
+    private void applyCloudBooks(List<CloudBook> books, List<String> categories) {
         if (cloudPullRefresh != null) {
             cloudPullRefresh.setRefreshing(false);
         }
         coverFailed.clear();
         cloudBooks.clear();
         cloudBooks.addAll(books);
+        cloudCategories.clear();
+        if (categories != null) {
+            for (String category : categories) {
+                String name = (category == null) ? "" : category.trim();
+                if (!name.isEmpty() && !cloudCategories.contains(name)) {
+                    cloudCategories.add(name);
+                }
+            }
+        }
+        for (CloudBook book : cloudBooks) {
+            if (!cloudCategories.contains(book.category)) {
+                cloudCategories.add(book.category);
+            }
+        }
         expandedCloudCategories.clear();
         if (cloudCategoryContainer != null) {
             rebuildCloudBookSections();
@@ -5616,13 +5657,9 @@ public class MainActivity extends Activity {
                 cloudSummaryView.setText("云端暂无词书，下拉页面刷新重试");
             }
         } else {
-            Set<String> categories = new HashSet<>();
-            for (CloudBook book : cloudBooks) {
-                categories.add(book.category);
-            }
             if (cloudSummaryView != null) {
                 cloudSummaryView.setText("共 " + cloudBooks.size() + " 本词书 · "
-                        + categories.size() + " 个分类 · 下拉顶部刷新 · 点击封面下载到设备");
+                        + cloudCategories.size() + " 个分类 · 下拉顶部刷新 · 点击封面下载到设备");
             }
         }
         StringBuilder detail = new StringBuilder();
@@ -5654,6 +5691,9 @@ public class MainActivity extends Activity {
             return;
         }
         Map<String, List<CloudBook>> grouped = new LinkedHashMap<>();
+        for (String category : cloudCategories) {
+            grouped.put(category, new ArrayList<>());
+        }
         for (CloudBook book : cloudBooks) {
             List<CloudBook> list = grouped.get(book.category);
             if (list == null) {
@@ -5692,6 +5732,19 @@ public class MainActivity extends Activity {
         count.setTextSize(11);
         count.setTextColor(COLOR_MUTED);
         header.addView(count);
+
+        if (books.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("该分类暂无词书");
+            empty.setTextSize(12);
+            empty.setTextColor(COLOR_MUTED);
+            LinearLayout.LayoutParams emptyLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            emptyLp.topMargin = dp(8);
+            section.addView(empty, emptyLp);
+            return;
+        }
 
         boolean expanded = expandedCloudCategories.contains(category);
         int limit = expanded ? books.size() : Math.min(6, books.size());
@@ -6235,18 +6288,28 @@ public class MainActivity extends Activity {
         if (cloudSummaryView != null) {
             cloudSummaryView.setText("正在获取云端词书列表...");
         }
-        appendLog("cloud list: GET " + base + "/api/books");
+        appendLog("cloud list: GET " + base + "/api/categories + /api/books");
         cloudExecutor.execute(() -> {
             try {
+                List<String> categories = new ArrayList<>();
+                try {
+                    byte[] categoryBody = httpGetBytes(base + "/api/categories", 64 * 1024);
+                    categories = parseCloudCategoryList(
+                            new String(categoryBody, StandardCharsets.UTF_8));
+                    appendLog("cloud categories: " + categories.size());
+                } catch (Exception categoryError) {
+                    appendLog("cloud categories failed: " + categoryError.getMessage());
+                }
                 byte[] body = httpGetBytes(base + "/api/books", CLOUD_MAX_RESPONSE_BYTES);
                 final List<CloudBook> books = parseCloudBookList(
                         new String(body, StandardCharsets.UTF_8));
+                final List<String> serverCategories = categories;
                 handler.post(() -> {
                     if (isDestroyed()) {
                         return;
                     }
                     cloudBusy = false;
-                    applyCloudBooks(books);
+                    applyCloudBooks(books, serverCategories);
                 });
             } catch (Exception e) {
                 final String message = (e.getMessage() != null)
