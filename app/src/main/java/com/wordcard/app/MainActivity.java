@@ -114,11 +114,11 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_CSV = 202;
     private static final int REQ_PICK_SCREEN_IMAGE = 203;
     private static final int REQ_DRAW_SCREEN_IMAGE = 204;
-    private static final String APP_VERSION = "2.17";
+    private static final String APP_VERSION = "2.18";
     private static final int OTA_MAX_SIZE_DEFAULT = 160 * 1024;
     private static final String PREFS_NAME = "wordcard_prefs";
     private static final String PREF_CLOUD_BASE_URL = "cloud_base_url";
-    private static final String DEFAULT_CLOUD_BASE_URL = "http://192.168.1.40:8000";
+    private static final String DEFAULT_CLOUD_BASE_URL = "http://112.74.97.147:8000/wordcard";
     private static final String DEVICE_PREFS_NAME = "wordcard_devices";
     private static final String DEVICE_KEY_PREFIX = "device_";
 
@@ -1665,7 +1665,7 @@ public class MainActivity extends Activity {
         LinearLayout serverCard = addCard(root);
         addCardTitle(serverCard, "云端服务器地址");
         cloudUrlView = new EditText(this);
-        styleEditText(cloudUrlView, "云端地址，例如 http://192.168.1.40:8000",
+        styleEditText(cloudUrlView, "云端地址，例如 http://112.74.97.147:8000/wordcard",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         LinearLayout.LayoutParams serverUrlLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
